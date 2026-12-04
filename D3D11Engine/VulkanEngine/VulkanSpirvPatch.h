@@ -644,4 +644,40 @@ namespace SpirvPatch {
         }
         return RebindResult::Rebound;
     }
+
+    namespace detail {
+        enum : uint32_t { DecBuiltIn = 11, DecInvariant = 18 };
+        enum : uint32_t { StorageOutput = 3, BuiltInPosition = 0 };
+    }
+
+    /** Decorates the stage's Position output Invariant, so every stage computing it from the same expression gets the
+        same depth; false if the module has no such output or it is decorated already. DXC turns `precise` into
+        NoContraction only, which Metal does not take as an invariance guarantee between two shaders. */
+    inline bool MarkPositionInvariant( std::vector<uint32_t>& code ) {
+        using namespace detail;
+        Module m;
+        if ( !Parse( code, m ) ) return false;
+        std::unordered_set<uint32_t> outputs, invariant;
+        for ( const auto& in : m.Insts ) {
+            const uint32_t* w = &code[in.At];
+            if ( in.Op == OpVariable && in.Words >= 4 && w[3] == StorageOutput ) outputs.insert( w[2] );
+            else if ( in.Op == OpDecorate && in.Words >= 3 && w[2] == DecInvariant ) invariant.insert( w[1] );
+        }
+        std::vector<uint32_t> out;
+        out.reserve( code.size() + 3 );
+        size_t copied = 0;
+        for ( const auto& in : m.Insts ) {
+            const uint32_t* w = &code[in.At];
+            if ( in.Op != OpDecorate || in.Words < 4 || w[2] != DecBuiltIn || w[3] != BuiltInPosition ) continue;
+            if ( !outputs.count( w[1] ) || invariant.count( w[1] ) ) continue;
+            const size_t end = in.At + in.Words;
+            out.insert( out.end(), code.begin() + static_cast<std::ptrdiff_t>( copied ), code.begin() + static_cast<std::ptrdiff_t>( end ) );
+            out.insert( out.end(), { ( 3u << 16 ) | OpDecorate, w[1], DecInvariant } );
+            copied = end;
+        }
+        if ( !copied ) return false;
+        out.insert( out.end(), code.begin() + static_cast<std::ptrdiff_t>( copied ), code.end() );
+        code.swap( out );
+        return true;
+    }
 }

@@ -46,6 +46,9 @@ struct VulkanDeviceCaps {
     /** drawIndirectCount: ExecuteIndirect with a count buffer draws natively. Without it (MoltenVK) the count is read
         on the CPU at record time. */
     bool DrawIndirectCount = false;
+    /** SV_Position outputs are decorated Invariant. The depth prepass and the passes that test against it rely on
+        equal depth from equal `precise` expressions; Metal (MoltenVK) only guarantees that for invariant positions. */
+    bool InvariantPosition = false;
     bool TimestampQueries = false;
     /** VK_EXT_device_generated_commands (+ maintenance5, buffer device address): ExecuteIndirect runs on the GPU. */
     bool DeviceGeneratedCommands = false;

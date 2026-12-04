@@ -130,6 +130,9 @@ namespace VulkanRhi {
             const uint32_t* first = static_cast<const uint32_t*>( code.pShaderBytecode );
             std::vector<uint32_t> words( first, first + code.BytecodeLength / 4 );
             if ( !device->VkCaps().MutableDescriptors ) RebindHeap( device, words );
+            constexpr VkShaderStageFlags kPositionStages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+                | VK_SHADER_STAGE_GEOMETRY_BIT;
+            if ( device->VkCaps().InvariantPosition && ( stage & kPositionStages ) ) SpirvPatch::MarkPositionInvariant( words );
             if ( !rs.m_PushConstantParams ) return words;
             std::vector<SpirvPatch::PushBlock> blocks;
             std::vector<uint32_t> params;

@@ -741,6 +741,9 @@ bool VulkanDevice::Init() {
         m_Caps.DrawIndirectCount = info->Features12.drawIndirectCount && !CommandLineHas( "-VKNOINDIRECTCOUNT", "-vknoindirectcount" );
         if ( !m_Caps.MutableDescriptors ) Logging::Inf( "Vulkan: no mutable descriptors; the bindless heap is one array per descriptor type." );
         if ( !m_Caps.DrawIndirectCount ) Logging::Inf( "Vulkan: no drawIndirectCount; indirect draw counts are read on the CPU." );
+        m_Caps.InvariantPosition = ( info->Props12.driverID == VK_DRIVER_ID_MOLTENVK || CommandLineHas( "-VKINVARIANT", "-vkinvariant" ) )
+            && !CommandLineHas( "-VKNOINVARIANT", "-vknoinvariant" );
+        if ( m_Caps.InvariantPosition ) Logging::Inf( "Vulkan: SV_Position outputs are marked invariant." );
         // 1.4 core features are enabled through VkPhysicalDeviceVulkan14Features instead of their extensions.
         const bool core14 = info->Core14();
         const bool pushDescriptorCore = info->PushDescriptorCore();
