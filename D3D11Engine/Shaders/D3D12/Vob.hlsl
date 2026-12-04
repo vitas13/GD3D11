@@ -140,11 +140,15 @@ VS_OUT VSMain( VS_ENTRY_IN e )
     return o;
 }
 
+// The lit passes cut out below the depth prepass's 0.5: Metal's depth-only pass can return a slightly different texel
+// for the same sample, and a pixel the prepass kept must never be dropped here (it would show the sky fill).
+#define VOB_LIT_CUTOUT 0.3
+
 float4 PSMain( VS_OUT i ) : SV_TARGET
 {
     const SurfGrad g = SurfGradFromQuad( i.uv, i.wpos );
     float4 t = tx.SampleGrad( smp, i.uv, g.uvDx, g.uvDy );
-    clip( t.a - 0.5 );
+    clip( t.a - VOB_LIT_CUTOUT );
     float3 N = normalize( i.wnrm );
     float3 geomN = N;
     if ( MatNormalIndex != 0xffffffff )
@@ -289,7 +293,7 @@ float4 ShadeVob( VS_OUT i, SurfGrad g )
     Texture2D difTex = GD_HEAP_MAT( DiffuseSlot( MatDiffuseIndex ) );
     float4 t = difTex.SampleGrad( smp, i.uv, g.uvDx, g.uvDy );
 #ifndef SHADE_VOB_NO_CLIP
-    clip( t.a - 0.5 );
+    clip( t.a - VOB_LIT_CUTOUT );
 #endif
     float3 N = normalize( i.wnrm );
     float3 geomN = N;
