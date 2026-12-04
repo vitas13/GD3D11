@@ -163,6 +163,9 @@ namespace VulkanRhi {
         /** Sets the pipeline's dynamic graphics state, skipping what the command buffer already has. */
         void ApplyDynamicState( const PipelineStateImpl& pso );
         bool PrepareDraw();
+        /** The draw count of a counted ExecuteIndirect on a device without drawIndirectCount: read from the count
+            buffer's host memory at record time, like ReplayIndirect; maxCount when it has none. */
+        UINT HostDrawCount( ResourceImpl* count, UINT64 countOffset, UINT maxCount );
         void ReplayIndirect( const CommandSignatureImpl& s, UINT maxCount, ResourceImpl* args, UINT64 argOffset,
             ResourceImpl* count, UINT64 countOffset );
         /** vkCmdExecuteGeneratedCommandsEXT for a signature with a generated layout; false to fall back to replay. */
@@ -246,6 +249,7 @@ namespace VulkanRhi {
         int64_t m_UntimedTicks = 0;
         bool m_LoggedIndirect = false;
         bool m_LoggedDgcFallback = false;
+        bool m_LoggedHostCount = false;
         bool m_LoggedBinding = false;
     };
 
@@ -805,16 +809,17 @@ namespace VulkanRhi {
             return;
         }
         TickScope driver( m_Stats.DriverDrawTicks );
+        const bool nativeCount = countBuf && m_Device->VkCaps().DrawIndirectCount;
         switch ( s->m_Args[0].Type ) {
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
             if ( !PrepareDraw() ) return;
-            if ( countBuf ) vkCmdDrawIndexedIndirectCount( m_Cmd, argBuf->m_Buffer, argOffset, countBuf->m_Buffer, countOffset, maxCount, s->m_Stride );
-            else vkCmdDrawIndexedIndirect( m_Cmd, argBuf->m_Buffer, argOffset, maxCount, s->m_Stride );
+            if ( nativeCount ) vkCmdDrawIndexedIndirectCount( m_Cmd, argBuf->m_Buffer, argOffset, countBuf->m_Buffer, countOffset, maxCount, s->m_Stride );
+            else vkCmdDrawIndexedIndirect( m_Cmd, argBuf->m_Buffer, argOffset, HostDrawCount( countBuf, countOffset, maxCount ), s->m_Stride );
             break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
             if ( !PrepareDraw() ) return;
-            if ( countBuf ) vkCmdDrawIndirectCount( m_Cmd, argBuf->m_Buffer, argOffset, countBuf->m_Buffer, countOffset, maxCount, s->m_Stride );
-            else vkCmdDrawIndirect( m_Cmd, argBuf->m_Buffer, argOffset, maxCount, s->m_Stride );
+            if ( nativeCount ) vkCmdDrawIndirectCount( m_Cmd, argBuf->m_Buffer, argOffset, countBuf->m_Buffer, countOffset, maxCount, s->m_Stride );
+            else vkCmdDrawIndirect( m_Cmd, argBuf->m_Buffer, argOffset, HostDrawCount( countBuf, countOffset, maxCount ), s->m_Stride );
             break;
         case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
             EndRenderingScope();
@@ -823,6 +828,21 @@ namespace VulkanRhi {
         default:
             break;
         }
+    }
+
+    UINT CommandListImpl::HostDrawCount( ResourceImpl* count, UINT64 countOffset, UINT maxCount ) {
+        if ( !count ) return maxCount;
+        const uint8_t* host = count->HostPointer();
+        if ( !host || countOffset + sizeof( UINT ) > count->m_Size ) {
+            if ( !m_LoggedHostCount ) {
+                m_LoggedHostCount = true;
+                Logging::Wrn( "Vulkan: no drawIndirectCount and the count buffer is not host-readable; all {} commands are drawn.", maxCount );
+            }
+            return maxCount;
+        }
+        UINT gpuCount = 0;
+        std::memcpy( &gpuCount, host + countOffset, sizeof( gpuCount ) );
+        return std::min( maxCount, gpuCount );
     }
 
     bool CommandListImpl::ExecuteGenerated( const CommandSignatureImpl& s, UINT maxCount, ResourceImpl* args, UINT64 argOffset,

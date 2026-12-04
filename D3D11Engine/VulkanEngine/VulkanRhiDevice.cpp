@@ -682,6 +682,35 @@ namespace VulkanRhi {
         if ( f12.descriptorBindingStorageBufferUpdateAfterBind ) types[typeCount++] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         if ( VkCaps().HeapUniformBuffers ) types[typeCount++] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 
+        if ( !VkCaps().MutableDescriptors ) {
+            // No mutable descriptors: one array per type (bindings 0..n) sharing the heap's index space. A slot lives in
+            // the array of whatever was last written to it; the shaders' heap variables are rebound to match.
+            VkDescriptorSetLayoutBinding typed[4] = {};
+            VkDescriptorBindingFlags typedFlags[4] = {};
+            for ( uint32_t i = 0; i < typeCount; ++i ) {
+                typed[i].binding = i;
+                typed[i].descriptorType = types[i];
+                typed[i].descriptorCount = VulkanDevice::kBindlessHeapSize;
+                typed[i].stageFlags = VK_SHADER_STAGE_ALL;
+                typedFlags[i] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
+                    | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+            }
+            VkDescriptorSetLayoutBindingFlagsCreateInfo typedFlagsInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO };
+            typedFlagsInfo.bindingCount = typeCount;
+            typedFlagsInfo.pBindingFlags = typedFlags;
+            VkDescriptorSetLayoutCreateInfo typedInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+            typedInfo.pNext = &typedFlagsInfo;
+            typedInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+            typedInfo.bindingCount = typeCount;
+            typedInfo.pBindings = typed;
+            if ( VkUtil::Failed( vkCreateDescriptorSetLayout( Vk(), &typedInfo, nullptr, &m_BindlessLayout ), "vkCreateDescriptorSetLayout (typed bindless)" ) ) {
+                m_BindlessLayout = VK_NULL_HANDLE;
+                return false;
+            }
+            m_MutableTypes.assign( types, types + typeCount );
+            return true;
+        }
+
         VkMutableDescriptorTypeListEXT list = { typeCount, types };
         VkMutableDescriptorTypeCreateInfoEXT mutableInfo = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT };
         mutableInfo.mutableDescriptorTypeListCount = 1;
@@ -1168,13 +1197,20 @@ namespace VulkanRhi {
             VkMutableDescriptorTypeCreateInfoEXT mutableInfo = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT };
             mutableInfo.mutableDescriptorTypeListCount = 1;
             mutableInfo.pMutableDescriptorTypeLists = &list;
-            VkDescriptorPoolSize size = { VK_DESCRIPTOR_TYPE_MUTABLE_EXT, desc->NumDescriptors };
+            // The typed arrays of a heap without mutable descriptors are not variable-sized: each holds the whole heap.
+            const bool mutableHeap = VkCaps().MutableDescriptors;
+            VkDescriptorPoolSize sizes[4] = { { VK_DESCRIPTOR_TYPE_MUTABLE_EXT, desc->NumDescriptors } };
+            uint32_t sizeCount = 1;
+            if ( !mutableHeap ) {
+                sizeCount = static_cast<uint32_t>( std::min<size_t>( m_MutableTypes.size(), 4 ) );
+                for ( uint32_t i = 0; i < sizeCount; ++i ) sizes[i] = { m_MutableTypes[i], VulkanDevice::kBindlessHeapSize };
+            }
             VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-            pci.pNext = &mutableInfo;
+            pci.pNext = mutableHeap ? &mutableInfo : nullptr;
             pci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
             pci.maxSets = 1;
-            pci.poolSizeCount = 1;
-            pci.pPoolSizes = &size;
+            pci.poolSizeCount = sizeCount;
+            pci.pPoolSizes = sizes;
             if ( CheckResult( vkCreateDescriptorPool( Vk(), &pci, nullptr, &heap->m_Pool ), "vkCreateDescriptorPool (heap)" ) )
                 return E_OUTOFMEMORY;
             const uint32_t count = desc->NumDescriptors;
@@ -1182,7 +1218,7 @@ namespace VulkanRhi {
             variable.descriptorSetCount = 1;
             variable.pDescriptorCounts = &count;
             VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-            ai.pNext = &variable;
+            ai.pNext = mutableHeap ? &variable : nullptr;
             ai.descriptorPool = heap->m_Pool;
             ai.descriptorSetCount = 1;
             ai.pSetLayouts = &m_BindlessLayout;
@@ -1206,6 +1242,12 @@ namespace VulkanRhi {
         heap->m_Id = id;
         *outHeap = heap.Detach();
         return S_OK;
+    }
+
+    uint32_t DeviceImpl::HeapBinding( VkDescriptorType type ) const {
+        const auto it = std::find( m_MutableTypes.begin(), m_MutableTypes.end(), type );
+        if ( it == m_MutableTypes.end() ) return UINT32_MAX;
+        return VkCaps().MutableDescriptors ? 0u : static_cast<uint32_t>( it - m_MutableTypes.begin() );
     }
 
     bool DeviceImpl::ReadGpuDescriptor( D3D12_GPU_DESCRIPTOR_HANDLE handle, Descriptor& out ) const {
@@ -1266,6 +1308,8 @@ namespace VulkanRhi {
                 || ( w.pBufferInfo && !buffer.buffer ) ) {
                 return;
             }
+            w.dstBinding = HeapBinding( w.descriptorType );
+            if ( w.dstBinding == UINT32_MAX ) return;
             vkUpdateDescriptorSets( Vk(), 1, &w, 0, nullptr );
             m_HeapWrites.fetch_add( 1, std::memory_order_relaxed );
             return;

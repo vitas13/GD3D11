@@ -106,12 +106,30 @@ namespace VulkanRhi {
             return module;
         }
 
+        /** Without mutable descriptors the heap is one array per descriptor type (set 1, bindings 0..n): moves each of
+            the stage's heap variables, which DXC puts on binding 0, to the array of its type. */
+        void RebindHeap( const DeviceImpl* device, std::vector<uint32_t>& words ) {
+            const SpirvPatch::RebindResult result = SpirvPatch::RebindHeapVariables( words, 1, 0,
+                [device]( const SpirvPatch::HeapVariable& v ) -> uint32_t {
+                    switch ( v.Type ) {
+                    case SpirvPatch::HeapVariable::Kind::SampledImage:  return device->HeapBinding( VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE );
+                    case SpirvPatch::HeapVariable::Kind::StorageImage:  return device->HeapBinding( VK_DESCRIPTOR_TYPE_STORAGE_IMAGE );
+                    case SpirvPatch::HeapVariable::Kind::UniformBuffer: return device->HeapBinding( VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER );
+                    case SpirvPatch::HeapVariable::Kind::StorageBuffer: return device->HeapBinding( VK_DESCRIPTOR_TYPE_STORAGE_BUFFER );
+                    default:                                            return SpirvPatch::kNoHeapBinding;
+                    }
+                } );
+            if ( result == SpirvPatch::RebindResult::Unsupported )
+                Logging::Wrn( "Vulkan: a shader indexes the descriptor heap with a type the heap has no array for; its heap reads stay on binding 0." );
+        }
+
         /** The stage's SPIR-V with the root signature's per-draw constants it reads lowered to push constants;
             parameters the stage still reads as uniform buffers are added to `uboFallback`. */
-        std::vector<uint32_t> LowerStage( const D3D12_SHADER_BYTECODE& code, const RootSignatureImpl& rs, VkShaderStageFlags stage,
-            uint32_t& uboFallback ) {
+        std::vector<uint32_t> LowerStage( const DeviceImpl* device, const D3D12_SHADER_BYTECODE& code, const RootSignatureImpl& rs,
+            VkShaderStageFlags stage, uint32_t& uboFallback ) {
             const uint32_t* first = static_cast<const uint32_t*>( code.pShaderBytecode );
             std::vector<uint32_t> words( first, first + code.BytecodeLength / 4 );
+            if ( !device->VkCaps().MutableDescriptors ) RebindHeap( device, words );
             if ( !rs.m_PushConstantParams ) return words;
             std::vector<SpirvPatch::PushBlock> blocks;
             std::vector<uint32_t> params;
@@ -476,7 +494,7 @@ namespace VulkanRhi {
                 Logging::Wrn( "Vulkan: a pipeline was handed a shader that is not SPIR-V." );
                 return E_INVALIDARG;
             }
-            words[stageCount] = LowerStage( *s.Code, *rs, s.Bit, uboFallback );
+            words[stageCount] = LowerStage( this, *s.Code, *rs, s.Bit, uboFallback );
             bits[stageCount] = s.Bit;
             if ( s.Bit == VK_SHADER_STAGE_VERTEX_BIT ) vsInfo = infos[stageCount];
             ++stageCount;
@@ -725,7 +743,7 @@ namespace VulkanRhi {
             return E_INVALIDARG;
         }
         uint32_t uboFallback = 0;
-        const std::vector<uint32_t> words = LowerStage( desc->CS, *rs, VK_SHADER_STAGE_COMPUTE_BIT, uboFallback );
+        const std::vector<uint32_t> words = LowerStage( this, desc->CS, *rs, VK_SHADER_STAGE_COMPUTE_BIT, uboFallback );
         VkShaderModule module = CreateModule( this, { words.data(), words.size() * sizeof( uint32_t ) } );
         if ( !module ) return E_FAIL;
         VkComputePipelineCreateInfo ci = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };

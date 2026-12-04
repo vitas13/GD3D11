@@ -538,4 +538,110 @@ namespace SpirvPatch {
             results[i] = LowerUniformToPushConstant( code, blocks[i].Binding, blocks[i].Offset, blocks[i].RangeSize, why );
         return results;
     }
+
+    /** What the `pick` of RebindHeapVariables returns for a heap variable it has no binding for. */
+    constexpr uint32_t kNoHeapBinding = 0xFFFFFFFFu;
+
+    /** A heap variable as `pick` sees it: the descriptor type of its element and, for an image, the element's SPIR-V
+        `Dim`, `Arrayed` and `Multisampled`. Texel buffers, subpass inputs, samplers and the rest are Other. */
+    struct HeapVariable {
+        enum class Kind { SampledImage, StorageImage, UniformBuffer, StorageBuffer, Other };
+        Kind Type = Kind::Other;
+        uint32_t Dim = 0;
+        bool Arrayed = false;
+        bool Multisampled = false;
+    };
+
+    /** Rebound: every heap variable sits on the binding `pick` gave it. Absent: nothing at (set, binding), or not a
+        SPIR-V module. Unsupported: `pick` had no binding for one of them; `code` is untouched. */
+    enum class RebindResult {
+        Rebound,
+        Absent,
+        Unsupported,
+    };
+
+    namespace detail {
+        enum : uint32_t { OpTypeImage = 25, OpTypeRuntimeArray = 29, OpFunction = 54 };
+        enum : uint32_t { DecBlock = 2, DecBufferBlock = 3 };
+        enum : uint32_t { StorageStorageBuffer = 12 };
+        enum : uint32_t { DimBuffer = 5, DimSubpassData = 6 };
+    }
+
+    /** Moves each variable at (`set`, `binding`), where -fvk-bind-resource-heap puts one per ResourceDescriptorHeap
+        type, to the binding `pick` returns for its HeapVariable, so typed arrays, one binding per descriptor type, can
+        stand in for a mutable-descriptor heap. Only Binding decorations change, and none if any answer is kNoHeapBinding. */
+    template <class Pick>
+    RebindResult RebindHeapVariables( std::vector<uint32_t>& code, uint32_t set, uint32_t binding, Pick&& pick ) {
+        using namespace detail;
+        using Kind = HeapVariable::Kind;
+        Module m;
+        if ( !Parse( code, m ) ) return RebindResult::Absent;
+
+        std::unordered_map<uint32_t, size_t> imageAt;
+        std::unordered_map<uint32_t, uint32_t> runtimeElement;
+        std::unordered_set<uint32_t> blocks, bufferBlocks;
+        std::vector<size_t> heapVars;
+        bool global = true;
+        for ( size_t k = 0; k < m.Insts.size(); ++k ) {
+            const auto& in = m.Insts[k];
+            const uint32_t* w = &code[in.At];
+            if ( in.Op == OpFunction ) global = false;
+            else if ( in.Op == OpTypeImage && in.Words >= 9 ) imageAt[w[1]] = in.At;
+            else if ( in.Op == OpTypeRuntimeArray && in.Words >= 3 ) runtimeElement[w[1]] = w[2];
+            else if ( in.Op == OpDecorate && in.Words >= 3 && w[2] == DecBlock ) blocks.insert( w[1] );
+            else if ( in.Op == OpDecorate && in.Words >= 3 && w[2] == DecBufferBlock ) bufferBlocks.insert( w[1] );
+            else if ( in.Op == OpVariable && in.Words >= 4 && global ) {
+                auto s = m.SetOf.find( w[2] );
+                auto b = m.BindingOf.find( w[2] );
+                if ( s != m.SetOf.end() && s->second == set && b != m.BindingOf.end() && b->second == binding ) heapVars.push_back( k );
+            }
+        }
+        if ( heapVars.empty() ) return RebindResult::Absent;
+
+        auto typeOp = [&]( uint32_t id ) {
+            auto it = m.TypeOp.find( id );
+            return it == m.TypeOp.end() ? 0u : it->second;
+        };
+        auto classify = [&]( const uint32_t* var ) {
+            HeapVariable v;
+            auto ptr = m.Types.find( var[1] );
+            if ( typeOp( var[1] ) != OpTypePointer || ptr == m.Types.end() || ptr->second.size() < 2 ) return v;
+            uint32_t element = ptr->second[1];
+            auto runtime = runtimeElement.find( element );
+            auto fixed = m.Types.find( element );
+            if ( runtime != runtimeElement.end() ) element = runtime->second;
+            else if ( typeOp( element ) == OpTypeArray && fixed != m.Types.end() && !fixed->second.empty() ) element = fixed->second[0];
+            auto image = imageAt.find( element );
+            if ( image != imageAt.end() ) {
+                const uint32_t* t = &code[image->second];
+                v.Dim = t[3];
+                v.Arrayed = t[5] != 0;
+                v.Multisampled = t[6] != 0;
+                if ( t[3] != DimBuffer && t[3] != DimSubpassData )
+                    v.Type = t[7] == 1 ? Kind::SampledImage : t[7] == 2 ? Kind::StorageImage : Kind::Other;
+            } else if ( typeOp( element ) == OpTypeStruct ) {
+                if ( var[3] == StorageStorageBuffer || ( var[3] == StorageUniform && bufferBlocks.count( element ) ) ) v.Type = Kind::StorageBuffer;
+                else if ( var[3] == StorageUniform && blocks.count( element ) ) v.Type = Kind::UniformBuffer;
+            }
+            return v;
+        };
+
+        std::unordered_map<uint32_t, uint32_t> moveTo;
+        bool supported = true;
+        for ( size_t k : heapVars ) {
+            const uint32_t* w = &code[m.Insts[k].At];
+            const HeapVariable v = classify( w );
+            const uint32_t to = static_cast<uint32_t>( pick( v ) );
+            if ( to == kNoHeapBinding ) supported = false;
+            moveTo[w[2]] = to;
+        }
+        if ( !supported ) return RebindResult::Unsupported;
+
+        for ( const auto& in : m.Insts ) {
+            if ( in.Op != OpDecorate || in.Words < 4 || code[in.At + 2] != DecBinding ) continue;
+            auto to = moveTo.find( code[in.At + 1] );
+            if ( to != moveTo.end() ) code[in.At + 3] = to->second;
+        }
+        return RebindResult::Rebound;
+    }
 }

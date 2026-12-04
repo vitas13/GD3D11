@@ -40,6 +40,12 @@ struct VulkanDeviceCaps {
     bool TessellationShader = false;
     /** Heap-indexed ConstantBuffers can live in the mutable heap (feature + limits); else they need regular bindings. */
     bool HeapUniformBuffers = false;
+    /** VK_EXT_mutable_descriptor_type: the bindless heap is one mutable array. Without it (MoltenVK) the heap is one
+        array per descriptor type and the shaders' heap variables are rebound by type. */
+    bool MutableDescriptors = false;
+    /** drawIndirectCount: ExecuteIndirect with a count buffer draws natively. Without it (MoltenVK) the count is read
+        on the CPU at record time. */
+    bool DrawIndirectCount = false;
     bool TimestampQueries = false;
     /** VK_EXT_device_generated_commands (+ maintenance5, buffer device address): ExecuteIndirect runs on the GPU. */
     bool DeviceGeneratedCommands = false;

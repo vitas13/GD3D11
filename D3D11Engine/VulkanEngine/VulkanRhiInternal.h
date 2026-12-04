@@ -574,6 +574,8 @@ namespace VulkanRhi {
         bool ReadGpuDescriptor( D3D12_GPU_DESCRIPTOR_HANDLE handle, Descriptor& out ) const;
 
         VkDescriptorSetLayout BindlessLayout() const { return m_BindlessLayout; }
+        /** Binding of `type` in the bindless set: 0 on a mutable heap, else its typed array; UINT32_MAX if the heap holds no such type. */
+        uint32_t HeapBinding( VkDescriptorType type ) const;
         /** Device-local scratch for copies core Vulkan can't do image to image (depth <-> colour). Grows only. */
         VkBuffer CopyScratch( VkDeviceSize size );
         FenceWaiter& Waiter() { return m_Waiter; }
@@ -649,7 +651,7 @@ namespace VulkanRhi {
         mutable std::mutex m_HeapMutex;   // heap registry + bindless set writes
         std::vector<DescriptorHeapImpl*> m_Heaps;   // index = id - 1
         VkDescriptorSetLayout m_BindlessLayout = VK_NULL_HANDLE;
-        std::vector<VkDescriptorType> m_MutableTypes;   // what the bindless array's slots may hold
+        std::vector<VkDescriptorType> m_MutableTypes;   // what the heap's slots may hold; the typed arrays' binding order
 
         std::mutex m_ScratchMutex;
         VkBuffer m_Scratch = VK_NULL_HANDLE;

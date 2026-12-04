@@ -433,7 +433,6 @@ namespace {
         require( info.GraphicsFamily != UINT32_MAX, "a graphics+compute queue that can present to a window" );
         require( info.Has( VK_KHR_SWAPCHAIN_EXTENSION_NAME ), VK_KHR_SWAPCHAIN_EXTENSION_NAME );
         require( info.PushDescriptors(), "push descriptors (Vulkan 1.4 or " VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME ")" );
-        require( info.MutableExtension && info.Mutable.mutableDescriptorType, VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME );
 
         const VkPhysicalDeviceFeatures& f = info.Features.features;
         require( f.multiDrawIndirect, "multiDrawIndirect" );
@@ -461,7 +460,6 @@ namespace {
         require( f12.shaderSampledImageArrayNonUniformIndexing, "shaderSampledImageArrayNonUniformIndexing" );
         require( f12.scalarBlockLayout, "scalarBlockLayout" );
         require( f12.shaderFloat16, "shaderFloat16" );
-        require( f12.drawIndirectCount, "drawIndirectCount" );
         require( f12.shaderOutputLayer, "shaderOutputLayer" );
         require( f12.separateDepthStencilLayouts, "separateDepthStencilLayouts" );
 
@@ -546,6 +544,8 @@ namespace {
             yn( info.Robustness2Extension && info.Robustness2.nullDescriptor ), yn( info.Features11.storageBuffer16BitAccess ),
             yn( info.Features.features.fragmentStoresAndAtomics ), yn( info.Features.features.depthBiasClamp ),
             yn( info.Features.features.fillModeNonSolid ) );
+        Logging::Inf( "Vulkan: optional: mutable descriptors {}, drawIndirectCount {}.",
+            yn( info.MutableExtension && info.Mutable.mutableDescriptorType ), yn( info.Features12.drawIndirectCount ) );
         auto source = []( bool core, bool ext ) { return core ? "1.4 core" : ext ? "extension" : "no"; };
         Logging::Inf( "Vulkan: promoted: push descriptors {}, maintenance5 {}, vertex attribute divisor {}.",
             source( info.PushDescriptorCore(), info.Has( VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME ) ),
@@ -730,11 +730,17 @@ bool VulkanDevice::Init() {
             m_BindingMessenger = VK_NULL_HANDLE;
         }
         // --- Extensions ---
-        std::vector<const char*> extensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, info->MutableExtension };
+        std::vector<const char*> extensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
         auto enableIf = [&]( bool condition, const char* ext ) {
             if ( condition ) extensions.push_back( ext );
             return condition;
         };
+        // MoltenVK has neither. -VKNOMUTABLE / -VKNOINDIRECTCOUNT take the same fallbacks on any driver, for A/B tests.
+        m_Caps.MutableDescriptors = enableIf( info->MutableExtension && info->Mutable.mutableDescriptorType
+            && !CommandLineHas( "-VKNOMUTABLE", "-vknomutable" ), info->MutableExtension );
+        m_Caps.DrawIndirectCount = info->Features12.drawIndirectCount && !CommandLineHas( "-VKNOINDIRECTCOUNT", "-vknoindirectcount" );
+        if ( !m_Caps.MutableDescriptors ) Logging::Inf( "Vulkan: no mutable descriptors; the bindless heap is one array per descriptor type." );
+        if ( !m_Caps.DrawIndirectCount ) Logging::Inf( "Vulkan: no drawIndirectCount; indirect draw counts are read on the CPU." );
         // 1.4 core features are enabled through VkPhysicalDeviceVulkan14Features instead of their extensions.
         const bool core14 = info->Core14();
         const bool pushDescriptorCore = info->PushDescriptorCore();
@@ -873,7 +879,7 @@ bool VulkanDevice::Init() {
         f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         f12.scalarBlockLayout = VK_TRUE;
         f12.shaderFloat16 = VK_TRUE;
-        f12.drawIndirectCount = VK_TRUE;
+        f12.drawIndirectCount = m_Caps.DrawIndirectCount;
         f12.shaderOutputLayer = VK_TRUE;
         f12.separateDepthStencilLayouts = VK_TRUE;
         f12.descriptorBindingUniformBufferUpdateAfterBind = sup12.descriptorBindingUniformBufferUpdateAfterBind;
@@ -956,8 +962,8 @@ bool VulkanDevice::Init() {
         features.pNext = &f11;
         f11.pNext = &f12;
         f12.pNext = &f13;
-        f13.pNext = &mutableFeatures;
-        void** tail = &mutableFeatures.pNext;
+        void** tail = &f13.pNext;
+        if ( m_Caps.MutableDescriptors ) { *tail = &mutableFeatures; tail = &mutableFeatures.pNext; }
         if ( core14 ) { *tail = &f14; tail = &f14.pNext; }
         if ( m_Caps.NullDescriptor ) { *tail = &robustness2; tail = &robustness2.pNext; }
         if ( m_Caps.DeviceFault ) { *tail = &fault; tail = &fault.pNext; }
