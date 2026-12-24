@@ -204,6 +204,8 @@ private:
         uint32_t AttachmentBase = 0;
         uint32_t Triangles = 0;
         uint32_t DrawnVobs = 0;
+        bool Open = false;
+        int Failures = 0;
     };
 
     bool CreateStates( float slopeBias );
@@ -211,6 +213,8 @@ private:
     void PrepareSkeletals( D3D11GraphicsEngine& engine, const XMFLOAT3& position );
     void AddAttachments( SkeletalVobInfo* vob, SkeletalCaster& caster, std::span<const XMFLOAT4X4> bones, FXMMATRIX world );
 
+    void RecordCascade( int index, const std::vector<VobInfo*>& casters );
+    static bool RecordGuarded( D3D11ShadowRecorder* recorder, int index, const std::vector<VobInfo*>* casters );
     void Reset( Cascade& cascade, int index );
     void GatherWorld( Cascade& cascade, int index );
     void GatherVobs( Cascade& cascade, int index, const std::vector<VobInfo*>& casters );

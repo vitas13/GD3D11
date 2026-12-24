@@ -10111,6 +10111,7 @@ XRESULT D3D11GraphicsEngine::OnVobRemovedFromWorld( zCVob* vob ) {
 }
 
 void D3D11GraphicsEngine::WaitForVobReaders() {
+    ZoneScopedN( "WaitForVobReaders" );
     // ThreadedShadowCulling: the cascade cull jobs walk the leaf lists until DrawWorldShadow joins them.
     if ( ShadowMaps ) ShadowMaps->WaitShadowCullingComplete();
 }

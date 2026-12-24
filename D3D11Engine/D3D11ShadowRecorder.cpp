@@ -15,10 +15,12 @@
 #include "Engine.h"
 #include "FloatingVobs.h"
 #include "GSky.h"
+#include "HookExceptionFilter.h"
 #include "MaterialFx.h"
 #include "SkeletalNodeAttachments.h"
 #include "SnowTracks.h"
 #include "WorldConverter.h"
+#include "WorldMeshSection.h"
 #include "WorldObjects.h"
 #include "oCGame.h"
 #include "zCMaterial.h"
@@ -35,8 +37,10 @@ namespace {
     constexpr UINT kInstanceSlot = 1;
     constexpr UINT kMaterialSlot = 12;
     constexpr uint32_t kNoBatch = UINT32_MAX;
-    constexpr uint32_t kMinDynamicBytes = 64 * 1024;
+    constexpr uint32_t kMinDynamicBytes = 32 * 1024;
     constexpr float kAlphaRef = 170.0f / 255.0f;
+    constexpr int kMaxFailures = 5;
+    constexpr DXGI_FORMAT kIndexFormat = sizeof( VERTEX_INDEX ) == sizeof( unsigned short ) ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
 
     ID3D11Buffer* NativeBuffer( GfxVertexBuffer* buffer ) {
         return buffer ? D3D11VertexBuffer::From( buffer )->GetVertexBuffer().Get() : nullptr;
@@ -64,10 +68,15 @@ namespace {
         return static_cast<uint32_t>( offset );
     }
 
+    void* Map( ID3D11DeviceContext1* context, ID3D11Buffer* buffer ) {
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        return SUCCEEDED( context->Map( buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped ) ) ? mapped.pData : nullptr;
+    }
+
     bool Fill( ID3D11DeviceContext1* context, ID3D11Buffer* buffer, const void* data, size_t size ) {
-        D3D11_MAPPED_SUBRESOURCE mapped;
-        if ( FAILED( context->Map( buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped ) ) ) return false;
-        memcpy( mapped.pData, data, size );
+        void* target = Map( context, buffer );
+        if ( !target ) return false;
+        memcpy( target, data, size );
         context->Unmap( buffer, 0 );
         return true;
     }
@@ -234,7 +243,7 @@ bool D3D11ShadowRecorder::Prepare( D3D11GraphicsEngine& engine, const Request& r
     f.NumCascades = request.NumCascades;
     for ( int i = 0; i < request.NumCascades; ++i ) {
         const CameraReplacement& camera = ( *request.Cameras )[i];
-        if ( !request.Targets[i].View || !camera.frustum.IsValid() ) return false;
+        if ( !request.Targets[i].View || !camera.frustum.IsValid() || m_Cascades[i].Failures > kMaxFailures ) return false;
         VS_ExConstantBuffer_PerFrame& constants = f.Cameras[i];
         constants.View = camera.ViewReplacement;
         constants.Projection = camera.ProjectionReplacement;
@@ -570,15 +579,16 @@ void D3D11ShadowRecorder::GatherSkeletals( Cascade& c, int index ) {
 
         for ( uint32_t a = caster.FirstAttachment; a < caster.FirstAttachment + caster.AttachmentCount; ++a ) {
             for ( const auto& [material, meshes] : f.Attachments[a].Visual->Meshes ) {
-                zCTexture* texture = nullptr;
-                if ( material ) {
-                    texture = CurrentTexture( material );
-                    if ( !texture || texture->GetCacheState() != zRES_CACHED_IN
-                        || texture->GetNameView().starts_with( "HUM_TEETH_V0.TGA" ) ) continue;
+                zCTexture* texture = material ? material->GetTextureSingle() : nullptr;
+                if ( material && ( !texture || texture->GetNameView().starts_with( "HUM_TEETH_V0.TGA" ) ) ) continue;
+                const bool tested = texture && ( texture->HasAlphaChannel() || material->HasAlphaTest() );
+                ID3D11ShaderResourceView* view = nullptr;
+                if ( tested ) {
+                    zCTexture* current = CurrentTexture( material );
+                    if ( !current || current->GetCacheState() != zRES_CACHED_IN ) current = texture;
+                    if ( current->GetCacheState() == zRES_CACHED_IN ) view = TextureView( current );
+                    if ( !view ) continue;
                 }
-                const bool tested = ( texture && texture->HasAlphaChannel() ) || ( material && material->HasAlphaTest() );
-                ID3D11ShaderResourceView* view = tested && texture ? TextureView( texture ) : nullptr;
-                if ( tested && !view ) continue;
                 const uint32_t constants = MaterialConstants( c, material, tested, true );
                 for ( auto const& mesh : meshes ) c.AttachmentDraws.push_back( { view, mesh.get(), material, a, constants } );
             }
@@ -628,9 +638,8 @@ bool D3D11ShadowRecorder::Upload( Cascade& c, const std::vector<VobInfo*>& caste
     if ( bytes == 0 ) return true;
     if ( !Reserve( c.Instances, bytes, D3D11_BIND_VERTEX_BUFFER, 0 ) ) return false;
 
-    D3D11_MAPPED_SUBRESOURCE mapped;
-    if ( FAILED( context->Map( c.Instances.Buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped ) ) ) return false;
-    auto* target = static_cast<uint8_t*>( mapped.pData );
+    auto* target = static_cast<uint8_t*>( Map( context, c.Instances.Buffer.Get() ) );
+    if ( !target ) return false;
     for ( size_t i = 0; i < c.CasterBatches.size(); ++i ) {
         const uint32_t batch = c.CasterBatches[i];
         if ( batch == kNoBatch ) continue;
@@ -661,9 +670,9 @@ bool D3D11ShadowRecorder::Upload( Cascade& c, const std::vector<VobInfo*>& caste
 
     if ( f.WindMetaSlot >= 0 && !c.Visuals.empty() ) {
         const uint32_t metaBytes = static_cast<uint32_t>( c.Visuals.size() * sizeof( VobWindMetadata ) );
-        if ( !Reserve( c.WindMeta, metaBytes, D3D11_BIND_SHADER_RESOURCE, sizeof( VobWindMetadata ) )
-            || FAILED( context->Map( c.WindMeta.Buffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped ) ) ) return false;
-        auto* meta = static_cast<VobWindMetadata*>( mapped.pData );
+        if ( !Reserve( c.WindMeta, metaBytes, D3D11_BIND_SHADER_RESOURCE, sizeof( VobWindMetadata ) ) ) return false;
+        auto* meta = static_cast<VobWindMetadata*>( Map( context, c.WindMeta.Buffer.Get() ) );
+        if ( !meta ) return false;
         for ( const VisualBatch& batch : c.Visuals ) {
             VobWindMetadata entry = {};
             entry.MinHeight = batch.Visual->BBox.Min.y;
@@ -748,7 +757,7 @@ void D3D11ShadowRecorder::Emit( Cascade& c, int index ) {
             const VisualBatch& batch = c.Visuals[draw.Batch];
             commands.Pixel( draw.Texture ? f.AlphaTest.Get() : nullptr, draw.Texture );
             commands.VertexConstants( kMaterialSlot, draw.MaterialOffset, materialSize );
-            commands.Geometry( vertices, sizeof( ExVertexStruct ), indices, VERTEX_INDEX_DXGI_FORMAT );
+            commands.Geometry( vertices, sizeof( ExVertexStruct ), indices, kIndexFormat );
             context->DrawIndexedInstanced( count, batch.Count, 0, 0, batch.First );
             c.Triangles += count / 3 * batch.Count;
             ++c.DrawnVobs;
@@ -771,7 +780,7 @@ void D3D11ShadowRecorder::Emit( Cascade& c, int index ) {
                 ID3D11Buffer* indices = NativeBuffer( part.Mesh->MeshIndexBuffer.get() );
                 const UINT count = static_cast<UINT>( part.Mesh->Indices.size() );
                 if ( !vertices || !indices || !count ) continue;
-                commands.Geometry( vertices, sizeof( ExSkelVertexStruct ), indices, VERTEX_INDEX_DXGI_FORMAT );
+                commands.Geometry( vertices, sizeof( ExSkelVertexStruct ), indices, kIndexFormat );
                 context->DrawIndexed( count, 0, 0 );
                 c.Triangles += count / 3;
             }
@@ -799,7 +808,7 @@ void D3D11ShadowRecorder::Emit( Cascade& c, int index ) {
             if ( !vertices ) continue;
             commands.Pixel( draw.Texture ? f.AlphaTest.Get() : nullptr, draw.Texture );
             commands.VertexConstants( kMaterialSlot, draw.MaterialOffset, materialSize );
-            commands.Geometry( vertices, sizeof( ExVertexStruct ), indices, VERTEX_INDEX_DXGI_FORMAT );
+            commands.Geometry( vertices, sizeof( ExVertexStruct ), indices, kIndexFormat );
             if ( indices ) {
                 const UINT count = static_cast<UINT>( draw.Mesh->Indices.size() );
                 context->DrawIndexedInstanced( count, instances, 0, 0, start );
@@ -813,9 +822,31 @@ void D3D11ShadowRecorder::Emit( Cascade& c, int index ) {
     }
 }
 
+bool D3D11ShadowRecorder::RecordGuarded( D3D11ShadowRecorder* recorder, int index, const std::vector<VobInfo*>* casters ) {
+    __try {
+        recorder->RecordCascade( index, *casters );
+        return true;
+    } __except ( ExpFilter( GetExceptionInformation(), GetExceptionCode() ) ) {
+        return false;
+    }
+}
+
 void D3D11ShadowRecorder::Record( int index, const std::vector<VobInfo*>& casters ) {
+    if ( RecordGuarded( this, index, &casters ) ) return;
+    Cascade& c = m_Cascades[index];
+    c.List.Reset();
+    ++c.Failures;
+    Logging::Err( "ShadowRecorder: cascade {} failed on its worker ({} so far), drawing it on the main thread", index, c.Failures );
+}
+
+void D3D11ShadowRecorder::RecordCascade( int index, const std::vector<VobInfo*>& casters ) {
     ZoneScopedN( "ShadowRecorder::Record" );
     Cascade& c = m_Cascades[index];
+    if ( c.Open ) {
+        Microsoft::WRL::ComPtr<ID3D11CommandList> unused;
+        c.Context->FinishCommandList( FALSE, unused.GetAddressOf() );
+    }
+    c.Open = true;
     Reset( c, index );
     if ( m_Frame.World ) GatherWorld( c, index );
     if ( m_Frame.Vobs ) GatherVobs( c, index, casters );
@@ -829,6 +860,7 @@ void D3D11ShadowRecorder::Record( int index, const std::vector<VobInfo*>& caster
         c.Context->FinishCommandList( FALSE, unused.GetAddressOf() );
         c.List.Reset();
     }
+    c.Open = false;
 }
 
 bool D3D11ShadowRecorder::Submit( int index, ID3D11DeviceContext1* context ) {

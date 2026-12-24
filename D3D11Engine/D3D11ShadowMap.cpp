@@ -250,7 +250,9 @@ D3D11ShadowMap::D3D11ShadowMap() {
     
 }
 
-D3D11ShadowMap::~D3D11ShadowMap() {}
+D3D11ShadowMap::~D3D11ShadowMap() {
+    WaitShadowCullingComplete();
+}
 
 bool D3D11ShadowMap::ShouldUseAtlas() const {
     const auto& settings = Engine::GAPI->GetRendererState().RendererSettings;
@@ -448,6 +450,7 @@ void D3D11ShadowMap::BindSamplerToCS( ID3D11DeviceContext1* context, UINT slot )
 XRESULT D3D11ShadowMap::PrepareRender()
 {
     ZoneScopedN("D3D11ShadowMap::PrepareRender");
+    WaitShadowCullingComplete();
     // Check if shadowmap resources need to be recreated due to setting changes
     {
         auto& settings = Engine::GAPI->GetRendererState().RendererSettings;

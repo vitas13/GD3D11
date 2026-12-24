@@ -271,6 +271,7 @@ public:
 
         // Make sure worker thread don't work on any point light
         Engine::WorkerThreadPool->clearAndFlush();
+        Engine::GAPI->WaitForVobReaders();
 
         int r;
         {
