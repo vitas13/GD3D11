@@ -77,10 +77,18 @@ namespace EngineLifetime {
             std::atomic<uint64_t> Frame{ 0 };
         };
 
-        Registry& R() {
+        constinit std::atomic<Registry*> g_Registry{ nullptr };
+
+        __declspec( noinline ) Registry& CreateRegistry() {
             // Leaked on purpose: engine destructors can still fire during static destruction at exit.
             static Registry* s = new Registry();
+            g_Registry.store( s, std::memory_order_release );
             return *s;
+        }
+
+        Registry& R() {
+            Registry* const registry = g_Registry.load( std::memory_order_acquire );
+            return registry ? *registry : CreateRegistry();
         }
 
         Handle MakeHandle( Kind kind, uint32_t index, uint32_t gen ) {
