@@ -228,6 +228,119 @@ namespace {
             return reinterpret_cast<TraceRayNearestHitFn>( kTraceRayNearestHit )( world, origin, ray, ignored, flags );
         }
     }
+
+    namespace StatusHook {
+        constexpr DWORD kUpdatePlayerStatus = 0x006C3140;
+        constexpr BYTE kPrologue[] = { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 };
+        constexpr BYTE kAfterPrologue[] = { 0x6A, 0xFF, 0x68, 0x80, 0x9E, 0x81, 0x00 };
+
+        constexpr DWORD kLibraryTimeStamp = 0x6B2474DB;
+        constexpr DWORD kLibraryImageSize = 0x21000;
+        constexpr DWORD kLibraryPreferredBase = 0x10000000;
+        constexpr size_t kLibraryHookList = 0x19BAC;
+        constexpr size_t kHandler = 0xD1B0;
+        constexpr size_t kCode = 0xD190;
+        constexpr size_t kCodeSize = 0x9E;
+        constexpr uint64_t kCodeHash = 0xD48CF762A1A59303ull;
+        constexpr size_t kRelocated[] = { 0xD1E7, 0xD1EC, 0xD213, 0xD220 };
+        constexpr size_t kOriginalAddress = 0xD19B;
+        constexpr size_t kRemovePush = 0xD1B1;
+        constexpr size_t kRemoveCall = 0xD1B8;
+        constexpr size_t kInstall = 0xD212;
+        constexpr size_t kInstallEnd = 0xD22C;
+
+        using Code = std::array<BYTE, kCodeSize>;
+
+        BYTE* s_Library = nullptr;
+        bool s_Unknown = false;
+        Code s_Original;
+        Code s_Kept;
+        DWORD s_AfterPrologue = kUpdatePlayerStatus + sizeof( kPrologue );
+
+        __declspec( naked ) void UpdatePlayerStatus() {
+            __asm {
+                mov eax, dword ptr fs:[0]
+                jmp dword ptr [s_AfterPrologue]
+            }
+        }
+
+        bool IsKnownLibrary( const BYTE* library ) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>( library + reinterpret_cast<const IMAGE_DOS_HEADER*>( library )->e_lfanew );
+            if ( nt->FileHeader.TimeDateStamp != kLibraryTimeStamp || nt->OptionalHeader.SizeOfImage != kLibraryImageSize ) return false;
+            Code code;
+            memcpy( code.data(), library + kCode, kCodeSize );
+            for ( const size_t at : kRelocated )
+                At<DWORD>( code.data(), at - kCode ) -= reinterpret_cast<DWORD>( library ) - kLibraryPreferredBase;
+            uint64_t hash = 0xCBF29CE484222325ull;
+            for ( const BYTE byte : code ) hash = ( hash ^ byte ) * 0x100000001B3ull;
+            return hash == kCodeHash;
+        }
+
+        bool HoldsUntouchedFunction( const BYTE* library ) {
+            struct Hook {
+                DWORD Address;
+                BYTE Original[sizeof( kPrologue )];
+            };
+            if ( memcmp( reinterpret_cast<const void*>( s_AfterPrologue ), kAfterPrologue, sizeof( kAfterPrologue ) ) != 0 ) return false;
+            Hook** const* hooks = At<Hook** const*>( library, kLibraryHookList );
+            if ( !hooks ) return false;
+            for ( Hook** hook = hooks[0]; hook != hooks[1]; ++hook )
+                if ( ( *hook )->Address == kUpdatePlayerStatus ) return memcmp( ( *hook )->Original, kPrologue, sizeof( kPrologue ) ) == 0;
+            return false;
+        }
+
+        bool Put( BYTE* library, const Code& code ) {
+            PatchGuard::Write( reinterpret_cast<uintptr_t>( library + kCode ), code.data(), kCodeSize, "KmLib status hook" );
+            return memcmp( library + kCode, code.data(), kCodeSize ) == 0;
+        }
+
+        BYTE* ModuleOf( const void* address ) {
+            HMODULE module = nullptr;
+            GetModuleHandleExW( GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                static_cast<LPCWSTR>( address ), &module );
+            return reinterpret_cast<BYTE*>( module );
+        }
+
+        void Keep() {
+            const auto* entry = reinterpret_cast<const BYTE*>( kUpdatePlayerStatus );
+            if ( entry[0] != 0xE9 ) return;
+            const BYTE* target = entry + 5 + At<int>( entry, 1 );
+            BYTE* library = ModuleOf( target );
+            if ( !library ) return;
+            if ( target != library + kHandler || !IsKnownLibrary( library ) || !HoldsUntouchedFunction( library ) ) {
+                s_Unknown = true;
+                Logging::Wrn( "UpdatePlayerStatus: its hook is not the known KmLib.dll build, left as it is" );
+                return;
+            }
+            memcpy( s_Original.data(), library + kCode, kCodeSize );
+            s_Kept = s_Original;
+            At<DWORD>( s_Kept.data(), kOriginalAddress - kCode ) = reinterpret_cast<DWORD>( &UpdatePlayerStatus );
+            memset( &s_Kept[kRemovePush - kCode], INST_NOP, 5 );
+            memset( &s_Kept[kRemoveCall - kCode], INST_NOP, 5 );
+            s_Kept[kInstall - kCode] = 0xEB;
+            s_Kept[kInstall - kCode + 1] = static_cast<BYTE>( kInstallEnd - kInstall - 2 );
+            if ( !Put( library, s_Kept ) ) {
+                s_Unknown = true;
+                Logging::Wrn( "UpdatePlayerStatus: KmLib.dll could not be changed, left as it is" );
+                return;
+            }
+            s_Library = library;
+            Logging::Inf( "UpdatePlayerStatus: the KmLib.dll hook stays in place between frames" );
+        }
+
+        void Release() {
+            const BYTE* code = s_Library + kCode;
+            if ( ModuleOf( code ) == s_Library && memcmp( code, s_Kept.data(), kCodeSize ) == 0 && Put( s_Library, s_Original ) )
+                Logging::Inf( "UpdatePlayerStatus: KmLib.dll rewrites its hook every frame again" );
+            s_Library = nullptr;
+        }
+
+        void Update() {
+            const bool wanted = Proby::V[13] != 0;
+            if ( wanted && !s_Library && !s_Unknown ) Keep();
+            else if ( !wanted && s_Library ) Release();
+        }
+    }
 }
 
 void EngineShortcuts::Hook() {
@@ -242,6 +355,7 @@ void EngineShortcuts::Hook() {
 void EngineShortcuts::Tick() {
     ParticleBoxes::LogStatistics();
     if ( !Proby::V[11] && !FarParticles::s_Waiting.empty() ) FarParticles::s_Waiting.clear();
+    StatusHook::Update();
 }
 
 void EngineShortcuts::ForgetWorld() {
