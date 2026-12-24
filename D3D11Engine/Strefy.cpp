@@ -1,4 +1,5 @@
 #include "Strefy.h"
+#include "ScriptSteps.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -479,6 +480,7 @@ namespace Strefy {
             SampleScripts( g_SlowMs > 0.0 );
             return DumpSamples( dir + "strefy_skrypty.txt" );
         }
+        if ( arg.starts_with( "punkty" ) ) return ScriptSteps::CheckWaypointSearch( arg.size() > 7 ? atoi( arg.c_str() + 7 ) : 100 );
         if ( arg.starts_with( "dump" ) ) {
             const std::string name = arg.size() > 5 ? arg.substr( 5 ) : "strefy.tsv";
             return Dump( dir + name, 0.002 );

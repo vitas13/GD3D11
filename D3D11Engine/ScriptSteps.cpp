@@ -32,6 +32,7 @@ namespace {
     constexpr DWORD kNextStep = 0x00791A98;
     constexpr BYTE kNextStepCode[] = { 0x8D, 0x7D, 0x48, 0x8B, 0xCF };
 
+    constexpr DWORD kDoStack = 0x00791960;
     constexpr DWORD kReturnToCaller = 0x00792504;
     constexpr int kFrameSize = 22;
     constexpr int kFrameReturn = 20;
@@ -143,19 +144,38 @@ namespace {
         return true;
     }
 
-    bool FindWaypoint( ScriptSteps::Parser* parser ) {
-        const int count = parser->DataCount;
-        if ( count < 2 || count > ScriptSteps::kDataSize || parser->Data[count - 1] != ScriptSteps::kVariable ) return false;
+    const ListNode* FirstWaypoint() {
         const void* game = *reinterpret_cast<const void* const*>( kGame );
         const void* world = game ? Read<const void*>( game, kGameWorld ) : nullptr;
         const void* wayNet = world ? Read<const void*>( world, kWorldWayNet ) : nullptr;
-        const ListNode* node = wayNet ? Read<const ListNode*>( wayNet, kWayNetList ) : nullptr;
+        return wayNet ? Read<const ListNode*>( wayNet, kWayNetList ) : nullptr;
+    }
+
+    bool FindWaypoint( ScriptSteps::Parser* parser ) {
+        const int count = parser->DataCount;
+        if ( count < 2 || count > ScriptSteps::kDataSize || parser->Data[count - 1] != ScriptSteps::kVariable ) return false;
+        const ListNode* node = FirstWaypoint();
         if ( !node ) return false;
         const Text& wanted = *reinterpret_cast<const Text*>( parser->Data[count - 2] );
         while ( node && node->Data && !IsSameName( Read<Text>( node->Data, kWaypointName ), wanted ) ) node = node->Next;
         parser->Data[count - 2] = node ? reinterpret_cast<int>( node->Data ) : 0;
         parser->Data[count - 1] = ScriptSteps::kValue;
         return true;
+    }
+
+    int SearchByScript( ScriptSteps::Parser* parser, const zSTRING& name ) {
+        parser->Data[0] = reinterpret_cast<int>( &name );
+        parser->Data[1] = ScriptSteps::kVariable;
+        parser->DataCount = 2;
+        reinterpret_cast<void( __thiscall* )( ScriptSteps::Parser*, int )>( kDoStack )( parser, s_WaypointSearch );
+        return parser->DataCount == 2 && parser->Data[1] == ScriptSteps::kValue ? parser->Data[0] : -1;
+    }
+
+    int SearchHere( ScriptSteps::Parser* parser, const zSTRING& name ) {
+        parser->Data[0] = reinterpret_cast<int>( &name );
+        parser->Data[1] = ScriptSteps::kVariable;
+        parser->DataCount = 2;
+        return FindWaypoint( parser ) && parser->DataCount == 2 && parser->Data[1] == ScriptSteps::kValue ? parser->Data[0] : -2;
     }
 
     bool IsTraceUnread() {
@@ -243,7 +263,41 @@ void ScriptSteps::Tick() {
 }
 
 void ScriptSteps::ForgetWorld() { s_Checked = false; }
+
+std::string ScriptSteps::CheckWaypointSearch( int every ) {
+    if ( s_WaypointSearch < 0 || !FirstWaypoint() ) return "ERR no waypoint search";
+    auto* parser = reinterpret_cast<Parser*>( zCParser::GetParser() );
+    const unsigned char* position = parser->Position;
+    const int count = parser->DataCount;
+    int index = 0, tried = 0, found = 0, wrong = 0;
+    unsigned long long script = 0, here = 0;
+    std::string example;
+    for ( const ListNode* node = FirstWaypoint(); node && node->Data; node = node->Next, ++index ) {
+        if ( index % std::max( every, 1 ) ) continue;
+        const Text& text = Read<Text>( node->Data, kWaypointName );
+        const std::string name( reinterpret_cast<const char*>( text.Characters ), text.Length );
+        std::string lower = name;
+        for ( char& letter : lower ) letter = static_cast<char>( tolower( static_cast<unsigned char>( letter ) ) );
+        for ( const std::string& tryName : { name, lower, name + "X" } ) {
+            const zSTRING wanted( tryName.c_str() );
+            const unsigned long long t0 = __rdtsc();
+            const int byScript = SearchByScript( parser, wanted );
+            const unsigned long long t1 = __rdtsc();
+            const int byUs = SearchHere( parser, wanted );
+            here += __rdtsc() - t1;
+            script += t1 - t0;
+            ++tried;
+            if ( byUs > 0 ) ++found;
+            if ( byScript != byUs && ++wrong == 1 ) example = std::format( ", first '{}': script {:08X}, here {:08X}", tryName, byScript, byUs );
+        }
+    }
+    parser->Position = position;
+    parser->DataCount = count;
+    return std::format( "OK {} waypoints, {} names tried, {} found, {} WRONG{}, script {:.3f} ms, here {:.3f} ms each",
+        index, tried, found, wrong, example, script / 1e6 / std::max( tried, 1 ), here / 1e6 / std::max( tried, 1 ) );
+}
 #else
 void ScriptSteps::Tick() {}
 void ScriptSteps::ForgetWorld() {}
+std::string ScriptSteps::CheckWaypointSearch( int ) { return "ERR not on this build"; }
 #endif
