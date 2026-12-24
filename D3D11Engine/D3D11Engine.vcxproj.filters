@@ -1026,6 +1026,9 @@
     <ClInclude Include="Strefy.h">
       <Filter>Engine</Filter>
     </ClInclude>
+    <ClInclude Include="ScriptSteps.h">
+      <Filter>Engine</Filter>
+    </ClInclude>
     <ClInclude Include="D3D12Engine\D3D12Device.h">
       <Filter>Engine\D3D12</Filter>
     </ClInclude>
@@ -1522,6 +1525,9 @@
       <Filter>Engine\GAPI</Filter>
     </ClCompile>
     <ClCompile Include="Strefy.cpp">
+      <Filter>Engine</Filter>
+    </ClCompile>
+    <ClCompile Include="ScriptSteps.cpp">
       <Filter>Engine</Filter>
     </ClCompile>
     <ClCompile Include="D3D12Engine\D3D12Device.cpp">

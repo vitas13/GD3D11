@@ -2,6 +2,7 @@
 #include "HookedFunctions.h"
 #include "EngineLifetime.h"
 #include "GothicAPI.h"
+#include "ScriptSteps.h"
 #include "zCParticleFX.h"
 #include "zCTimer.h"
 #include "zCVob.h"
@@ -554,12 +555,14 @@ void EngineShortcuts::Tick() {
     if ( !Proby::V[11] && !FarParticles::s_Waiting.empty() ) FarParticles::s_Waiting.clear();
     StatusHook::Update();
     PreviewHook::Update();
+    ScriptSteps::Tick();
 }
 
 void EngineShortcuts::ForgetWorld() {
     FarParticles::s_Waiting.clear();
     HeroFloor::s_NewWorld = true;
     SpawnSpread::Forget();
+    ScriptSteps::ForgetWorld();
 }
 #else
 void EngineShortcuts::Hook() {}
