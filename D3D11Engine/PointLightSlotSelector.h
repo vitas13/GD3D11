@@ -202,6 +202,8 @@ public:
         down, so `vob` is never dereferenced. */
     void InvalidateStaticForVobRemoved( const zCVob* vob );
 
+    static void OnLightMoved( zCVobLight* light );
+
 private:
     void DrainPendingVobChanges();
     void ReleaseStaticSlot( uint32_t slot );

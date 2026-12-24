@@ -67,6 +67,148 @@ namespace {
             if ( node && pc.IsLeafVisible( *node ) ) return true;
         return false;
     }
+
+    constexpr float kIndexReachSlack = 1.01f;
+    constexpr size_t kIndexRechecksPerFrame = 32;
+    constexpr uint32_t kIndexCheckSummaryFrames = 600;
+
+    struct LightPositionIndex {
+        std::vector<float> X, Y, Z;
+        std::vector<VobLightInfo*> Fixed;
+        std::vector<VobLightInfo*> Movable;
+        size_t RegisteredLights = 0;
+        size_t RecheckAt = 0;
+        uint32_t WorldGeneration = 0;
+        uint32_t MirrorEpoch = 0;
+        bool Valid = false;
+
+        bool IsCurrent() const {
+            return Valid && RegisteredLights == Engine::GAPI->GetVobLightMap().size()
+                && WorldGeneration == Engine::GAPI->GetWorldGeneration()
+                && MirrorEpoch == Engine::GAPI->LightMirrorEpoch;
+        }
+
+        void Append( VobLightInfo* info, const XMFLOAT3& position ) {
+            X.push_back( position.x );
+            Y.push_back( position.y );
+            Z.push_back( position.z );
+            Fixed.push_back( info );
+        }
+
+        void Build() {
+            ZoneScopedN( "LightIndexBuild" );
+            X.clear();
+            Y.clear();
+            Z.clear();
+            Fixed.clear();
+            Movable.clear();
+            for ( const auto& [vob, info] : Engine::GAPI->GetVobLightMap() ) {
+                if ( !info ) continue;
+                if ( info->Vob && info->InWorld && info->IsStaticVobLight ) Append( info, info->Vob->GetPositionWorld() );
+                else Movable.push_back( info );
+            }
+            while ( Fixed.size() % 4 ) Append( nullptr, XMFLOAT3( 0.0f, 0.0f, 0.0f ) );
+            RegisteredLights = Engine::GAPI->GetVobLightMap().size();
+            WorldGeneration = Engine::GAPI->GetWorldGeneration();
+            MirrorEpoch = Engine::GAPI->LightMirrorEpoch;
+            Valid = true;
+        }
+
+        bool Refresh( size_t slot ) {
+            const XMFLOAT3 position = Fixed[slot]->Vob->GetPositionWorld();
+            if ( position.x == X[slot] && position.y == Y[slot] && position.z == Z[slot] ) return false;
+            X[slot] = position.x;
+            Y[slot] = position.y;
+            Z[slot] = position.z;
+            return true;
+        }
+
+        size_t Recheck( size_t count, const VobLightInfo*& firstStale ) {
+            size_t stale = 0;
+            for ( size_t n = std::min( count, Fixed.size() ); n > 0; --n ) {
+                if ( ++RecheckAt >= Fixed.size() ) RecheckAt = 0;
+                const VobLightInfo* info = Fixed[RecheckAt];
+                if ( info && info->InWorld && Refresh( RecheckAt ) && !stale++ ) firstStale = info;
+            }
+            return stale;
+        }
+
+        template<typename Visit>
+        void VisitNear( const XMFLOAT3& center, float reach, const Visit& visit ) const {
+            const __m128 centerX = _mm_set1_ps( center.x );
+            const __m128 centerY = _mm_set1_ps( center.y );
+            const __m128 centerZ = _mm_set1_ps( center.z );
+            const __m128 reachSq = _mm_set1_ps( reach * reach );
+            for ( size_t i = 0; i < Fixed.size(); i += 4 ) {
+                const __m128 dx = _mm_sub_ps( _mm_loadu_ps( X.data() + i ), centerX );
+                const __m128 dy = _mm_sub_ps( _mm_loadu_ps( Y.data() + i ), centerY );
+                const __m128 dz = _mm_sub_ps( _mm_loadu_ps( Z.data() + i ), centerZ );
+                const __m128 distSq = _mm_add_ps( _mm_add_ps( _mm_mul_ps( dx, dx ), _mm_mul_ps( dy, dy ) ), _mm_mul_ps( dz, dz ) );
+                const int outside = _mm_movemask_ps( _mm_cmpgt_ps( distSq, reachSq ) );
+                if ( outside == 0xF ) continue;
+                for ( int lane = 0; lane < 4; ++lane )
+                    if ( !( outside & ( 1 << lane ) ) ) visit( Fixed[i + lane] );
+            }
+            for ( VobLightInfo* info : Movable ) visit( info );
+        }
+    };
+
+    LightPositionIndex& g_LightIndex = *new LightPositionIndex;
+
+    struct LightIndexCheck {
+        std::vector<PointLightSlotSelector::Candidate> Indexed;
+        std::vector<PointLightSlotSelector::Candidate> Walked;
+        uint64_t NextReport = 0;
+        uint32_t Frames = 0;
+        uint32_t DifferingFrames = 0;
+
+        void Compare( const std::vector<PointLightSlotSelector::Candidate>& walked, size_t staleCount, const VobLightInfo* firstStale ) {
+            ++Frames;
+            Walked = walked;
+            constexpr auto key = &PointLightSlotSelector::Candidate::key;
+            std::ranges::sort( Walked, {}, key );
+            std::ranges::sort( Indexed, {}, key );
+            const auto [inWalk, inIndex] = std::ranges::mismatch( Walked, Indexed, {}, key, key );
+            const bool walkEnded = inWalk == Walked.end();
+            const bool indexEnded = inIndex == Indexed.end();
+            if ( walkEnded && indexEnded && !staleCount ) return;
+            ++DifferingFrames;
+            const uint64_t now = GetTickCount64();
+            if ( now < NextReport ) return;
+            NextReport = now + 1000;
+
+            const VobLightInfo* first = firstStale;
+            const char* verdict = "has a stale position";
+            if ( !walkEnded || !indexEnded ) {
+                const bool missed = indexEnded || ( !walkEnded && inWalk->key < inIndex->key );
+                first = missed ? inWalk->light : inIndex->light;
+                verdict = missed ? "is missing from the index" : "is only in the index";
+            }
+            const XMFLOAT3 position = first->Vob->GetPositionWorld();
+            Logging::Wrn( "Light index check: {} lights by the full walk, {} by the index, {} stale positions; first light {} at {:.0f} {:.0f} {:.0f} {}",
+                Walked.size(), Indexed.size(), staleCount, static_cast<const void*>( first->Vob ), position.x, position.y, position.z, verdict );
+        }
+
+        void Summarize() {
+            if ( !Frames ) return;
+            Logging::Inf( "Light index check: {} frames compared, {} with a difference ({} lights, {} always tested)",
+                Frames, DifferingFrames, g_LightIndex.RegisteredLights, g_LightIndex.Movable.size() );
+            Frames = 0;
+            DifferingFrames = 0;
+        }
+    };
+
+    LightIndexCheck g_LightIndexCheck;
+}
+
+
+void PointLightSlotSelector::OnLightMoved( zCVobLight* light ) {
+    if ( !g_LightIndex.Valid ) return;
+    const auto& lights = Engine::GAPI->GetVobLightMap();
+    const auto it = lights.find( light );
+    if ( it == lights.end() || !it->second->IsStaticVobLight ) return;
+    const auto slot = std::ranges::find( g_LightIndex.Fixed, it->second );
+    if ( slot != g_LightIndex.Fixed.end() ) g_LightIndex.Refresh( slot - g_LightIndex.Fixed.begin() );
 }
 
 
@@ -317,6 +459,7 @@ void PointLightSlotSelector::InvalidateStaticForVobRemoved( const zCVob* vob ) {
 
 
 void PointLightSlotSelector::BuildCandidates( std::vector<Candidate>& out ) {
+    ZoneScopedN( "BuildCandidates" );
     out.clear();
     ++m_SweepFrame;
 
@@ -345,15 +488,15 @@ void PointLightSlotSelector::BuildCandidates( std::vector<Candidate>& out ) {
     }
 
     // Every registered light, not this frame's visible set: a light you turned away from must keep its cube.
-    for ( const auto& [vob, info] : Engine::GAPI->GetVobLightMap() ) {
-        if ( !info || !info->Vob ) continue;
-        if ( info->IsStaticVobLight && dropStaticLights ) continue;
+    const auto consider = [&]( VobLightInfo* info ) {
+        if ( !info || !info->Vob ) return;
+        if ( info->IsStaticVobLight && dropStaticLights ) return;
         // Out of the world (oCWorld::DisableVob): in no leaf, lights nothing - no candidate, so its slot goes.
-        if ( !info->InWorld ) continue;
+        if ( !info->InWorld ) return;
 
         const XMFLOAT3 pos = info->Vob->GetPositionWorld();
         const float distSq = XMVectorGetX( XMVector3LengthSq( XMVectorSubtract( XMLoadFloat3( &pos ), camPos ) ) );
-        if ( distSq > releaseSq ) continue;
+        if ( distSq > releaseSq ) return;
 
         Lookup::RangeState& st = m_Lookup->Stationary[info->Vob];
         st.lastSeen = m_SweepFrame;
@@ -361,17 +504,17 @@ void PointLightSlotSelector::BuildCandidates( std::vector<Candidate>& out ) {
             st.offSince = 0;
         } else {
             if ( !st.offSince ) st.offSince = m_SweepFrame ? m_SweepFrame : 1;
-            if ( m_SweepFrame - st.offSince > kSwitchedOffRetentionFrames ) continue;   // long off: let the cube go
+            if ( m_SweepFrame - st.offSince > kSwitchedOffRetentionFrames ) return;   // long off: let the cube go
         }
         const float snapped = std::ceil( info->Vob->GetLightRange() / kShadowRangeQuantum ) * kShadowRangeQuantum;
         if ( snapped > st.shadowRange ) st.shadowRange = snapped;
-        if ( st.shadowRange <= 0.0f ) continue;   // a zero-range light has no cube to render
+        if ( st.shadowRange <= 0.0f ) return;   // a zero-range light has no cube to render
         // A baked light only needs its cube where it is shaded for real: inside the far field's near band
         float lightActivateSq = activateSq;
-        if ( info->FarFieldBaked && settings.StaticLightBakedOnly ) continue;   // the bake shades it: no cube at all
+        if ( info->FarFieldBaked && settings.StaticLightBakedOnly ) return;   // the bake shades it: no cube at all
         if ( info->FarFieldBaked ) {
             const float reach = std::min( activate, settings.StaticLightNearRadius + settings.StaticLightFadeWidth + st.shadowRange );
-            if ( distSq > ( reach + m_Cfg.DomeMargin ) * ( reach + m_Cfg.DomeMargin ) ) continue;
+            if ( distSq > ( reach + m_Cfg.DomeMargin ) * ( reach + m_Cfg.DomeMargin ) ) return;
             lightActivateSq = reach * reach;
         }
 
@@ -406,6 +549,29 @@ void PointLightSlotSelector::BuildCandidates( std::vector<Candidate>& out ) {
         // can sit in a different sector than the player, and the light around the player still matters.
         if ( c.active && isDynamicLight && !c.forced && !AnyLeafPortalVisible( info ) ) c.active = false;
         out.push_back( c );
+    };
+    const auto considerAll = [&] {
+        for ( const auto& [vob, info] : Engine::GAPI->GetVobLightMap() ) consider( info );
+    };
+
+    const int indexMode = Proby::V[9];
+    if ( indexMode != 2 || g_LightIndexCheck.Frames >= kIndexCheckSummaryFrames ) g_LightIndexCheck.Summarize();
+    if ( !indexMode ) {
+        g_LightIndex.Valid = false;
+        considerAll();
+    } else {
+        if ( !g_LightIndex.IsCurrent() ) g_LightIndex.Build();
+        XMFLOAT3 camera;
+        XMStoreFloat3( &camera, camPos );
+        g_LightIndex.VisitNear( camera, release * kIndexReachSlack, consider );
+        const VobLightInfo* firstStale = nullptr;
+        const size_t staleCount = g_LightIndex.Recheck( indexMode == 2 ? g_LightIndex.Fixed.size() : kIndexRechecksPerFrame, firstStale );
+        if ( indexMode == 2 ) {
+            g_LightIndexCheck.Indexed.swap( out );
+            out.clear();
+            considerAll();
+            g_LightIndexCheck.Compare( out, staleCount, firstStale );
+        }
     }
 
     // Drop tracking entries for lights long out of the dome. Swept rarely; walks the whole map.
