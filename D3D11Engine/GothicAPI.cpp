@@ -2571,6 +2571,7 @@ void GothicAPI::GetVisibleDecalList( std::vector<zCVob*>& decals ) {
     float vVfxRangeSq = RendererState.RendererSettings.VisualFXDrawRadius * RendererState.RendererSettings.VisualFXDrawRadius;
     float dist;
     if ( Proby::V[7] ) RefreshNearDecals();
+    else NearDecals.Valid = false;
     const bool verifyNear = Proby::V[7] == 2;
     const bool nearOnly = Proby::V[7] && !verifyNear;
     for ( size_t n = 0; n < ( nearOnly ? NearDecals.Indices.size() : DecalVobs.size() ); ++n ) {
