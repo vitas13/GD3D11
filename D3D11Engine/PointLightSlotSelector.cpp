@@ -202,10 +202,10 @@ namespace {
 }
 
 
-void PointLightSlotSelector::OnLightMoved( zCVobLight* light ) {
-    if ( !g_LightIndex.Valid ) return;
+void PointLightSlotSelector::OnLightMoved( zCVob* light ) {
+    if ( !g_LightIndex.Valid || !Engine::GAPI ) return;
     const auto& lights = Engine::GAPI->GetVobLightMap();
-    const auto it = lights.find( light );
+    const auto it = lights.find( static_cast<zCVobLight*>( light ) );
     if ( it == lights.end() || !it->second->IsStaticVobLight ) return;
     const auto slot = std::ranges::find( g_LightIndex.Fixed, it->second );
     if ( slot != g_LightIndex.Fixed.end() ) g_LightIndex.Refresh( slot - g_LightIndex.Fixed.begin() );

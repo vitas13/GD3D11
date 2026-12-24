@@ -2,6 +2,7 @@
 #include "GothicAPI.h"
 #include "HookedFunctions.h"
 #include "EngineLifetime.h"
+#include "PointLightSlotSelector.h"
 #include "zCArray.h"
 #include "zCObject.h"
 #include "zCPolygon.h"
@@ -95,9 +96,13 @@ public:
             vobHasMoved = (*reinterpret_cast<unsigned char*>(*reinterpret_cast<DWORD*>(reinterpret_cast<DWORD>(thisptr) + 0xFC) + 0x88) & 0x03);
         }
 
+        const bool lightHasMoved = vobHasMoved && thisptr->GetVobType() == zVOB_TYPE_LIGHT;
+
         HookedFunctions::OriginalFunctions.original_zCVobEndMovement( thisptr );
 
         hook_infunc
+
+            if ( lightHasMoved ) PointLightSlotSelector::OnLightMoved( thisptr );
 
             if ( vobHasMoved ) {
                 Engine::GAPI->OnVobMoved( thisptr );
@@ -118,9 +123,13 @@ public:
                 vobHasMoved = (*reinterpret_cast<unsigned char*>(collObj + 0x88) & 0x03);
         }
 
+        const bool lightHasMoved = vobHasMoved && thisptr->GetVobType() == zVOB_TYPE_LIGHT;
+
         HookedFunctions::OriginalFunctions.original_zCVobEndMovement( thisptr, transformChanged_hint );
 
         hook_infunc
+
+        if ( lightHasMoved ) PointLightSlotSelector::OnLightMoved( thisptr );
 
         if ( vobHasMoved && transformChanged_hint )
             Engine::GAPI->OnVobMoved( thisptr );
