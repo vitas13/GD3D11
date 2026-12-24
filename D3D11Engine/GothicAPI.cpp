@@ -71,6 +71,7 @@
 #include "SharedVisualRegistry.h"
 #include "MaterialFx.h"
 #include "MaterialLayers.h"
+#include "PointLightSlotSelector.h"
 #include "AsyncVisualExtractor.h"
 #include "ThreadPool.h"
 #include "zFILE.h"
@@ -2605,6 +2606,8 @@ bool GothicAPI::IsMaterialActive( zCMaterial* mat ) const {
 
 /** Called when a vob moved */
 void GothicAPI::OnVobMoved( zCVob* vob ) {
+    if ( vob->GetVobType() == zVOB_TYPE_LIGHT ) PointLightSlotSelector::OnLightMoved( static_cast<zCVobLight*>(vob) );
+
     static auto checkMatrix = []( FXMMATRIX a, CXMMATRIX b ) -> bool {
         const uint32_t mask = _mm_movemask_epi8( _mm_packs_epi16(
             _mm_packs_epi32 (
