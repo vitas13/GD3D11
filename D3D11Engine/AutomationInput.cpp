@@ -672,6 +672,8 @@ namespace AutomationInput {
                 }
                 return "OK";
             }
+            if ( cmd == "strefy" ) return Strefy::Command( arg, g_Dir );
+            if ( cmd == "proba" ) return Proby::Command( arg );
             if ( cmd == "freecam" || cmd == "campos" || cmd == "lookat" || cmd == "camget" ) return ExecuteCamera( cmd, arg );
             if ( cmd == "pick" ) return ExecutePick( arg );
             if ( cmd == "state" ) return StateText();
