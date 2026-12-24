@@ -883,6 +883,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_MaterialFxZeroCB;   // b12 whenever no stage is active
     MaterialFxCB m_MaterialFxBound = {};
     ID3D11ShaderResourceView* m_MaterialFxDetailBound = nullptr;
+    bool m_MaterialFxZeroBound = true;
     ID3D11ShaderResourceView* m_MaterialFxLayerBound[3] = {};   // t24..t26
     void ResetMaterialFx();   // frame start: zero bound
 

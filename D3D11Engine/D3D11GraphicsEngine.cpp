@@ -2544,6 +2544,17 @@ namespace {
     constexpr UINT kReflectionCubeSlot = 4;    // PS_Diffuse.hlsl
     constexpr UINT kEnvTextureSlot = 29;       // PS_Diffuse.hlsl, PS_EnvMap.hlsl
     constexpr UINT kMaterialLayerSlot = 24;    // Shaders/include/MaterialLayer.h: t24 layer, t25 mask, t26 layer normal map
+
+    bool HasMaterialStage( zCMaterial* mat, bool objectFx, bool waveSources ) {
+        if ( !mat ) return false;
+        if ( mat->HasTexAniMap() || MaterialFx::HasWaves( mat ) || ( waveSources && MaterialFx::IsWaveBorder( mat ) ) ) return true;
+        if ( objectFx ) {
+            float detailScale;
+            if ( MaterialFx::GetEnvStrength( mat ) != 0.0f || MaterialFx::GetItemEnvFactor( mat ) != 0.0f
+                || MaterialFx::GetDetailTexture( mat, detailScale ) ) return true;
+        }
+        return Engine::GAPI->GetRendererState().RendererSettings.MaterialLayers && MaterialLayers::Has( mat );
+    }
 }
 
 void D3D11GraphicsEngine::ResetMaterialFx() {
@@ -2557,10 +2568,14 @@ void D3D11GraphicsEngine::ResetMaterialFx() {
     GetContext()->PSSetConstantBuffers( kMaterialFxSlot, 1, m_MaterialFxZeroCB.GetAddressOf() );
     m_MaterialFxBound = {};
     m_MaterialFxDetailBound = nullptr;
+    m_MaterialFxZeroBound = true;
     for ( auto& srv : m_MaterialFxLayerBound ) srv = nullptr;
 }
 
 void D3D11GraphicsEngine::BindMaterialFx( zCMaterial* mat, bool objectFx ) {
+    const bool unchanged = Proby::V[5] && m_MaterialFxZeroBound && !HasMaterialStage( mat, objectFx, m_WaveSourceSRV.Get() != nullptr );
+    if ( unchanged && Proby::V[5] != 2 ) return;
+
     MaterialFxCB cb = {};
     float2 offset;
     if ( MaterialFx::GetOffset( mat, offset ) ) cb.TexAniOffset = XMFLOAT2( offset.x, offset.y );
@@ -2625,6 +2640,8 @@ void D3D11GraphicsEngine::BindMaterialFx( zCMaterial* mat, bool objectFx ) {
 
     if ( memcmp( &cb, &m_MaterialFxBound, sizeof( cb ) ) == 0 && detailSrv == m_MaterialFxDetailBound
         && ( !layerSrv[0] || memcmp( layerSrv, m_MaterialFxLayerBound, sizeof( layerSrv ) ) == 0 ) ) return;
+    static int wrongReturns = 0;
+    if ( unchanged && ++wrongReturns <= 20 ) Logging::Err( "BindMaterialFx: the early return would have skipped a needed binding" );
     m_MaterialFxBound = cb;
     m_MaterialFxDetailBound = detailSrv;
     if ( detailSrv ) GetContext()->PSSetShaderResources( kDetailTextureSlot, 1, &detailSrv );
@@ -2634,7 +2651,8 @@ void D3D11GraphicsEngine::BindMaterialFx( zCMaterial* mat, bool objectFx ) {
     if ( cb.EnvAlpha != 0.0f || cb.ItemEnv.x != 0.0f ) GetContext()->PSSetShaderResources( kReflectionCubeSlot, 1, ReflectionCube.GetAddressOf() );
 
     const MaterialFxCB zero = {};
-    if ( memcmp( &cb, &zero, sizeof( cb ) ) == 0 ) {
+    m_MaterialFxZeroBound = memcmp( &cb, &zero, sizeof( cb ) ) == 0;
+    if ( m_MaterialFxZeroBound ) {
         GetContext()->VSSetConstantBuffers( kMaterialFxSlot, 1, m_MaterialFxZeroCB.GetAddressOf() );
         GetContext()->PSSetConstantBuffers( kMaterialFxSlot, 1, m_MaterialFxZeroCB.GetAddressOf() );
         return;
