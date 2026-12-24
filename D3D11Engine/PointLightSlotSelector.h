@@ -202,7 +202,7 @@ public:
         down, so `vob` is never dereferenced. */
     void InvalidateStaticForVobRemoved( const zCVob* vob );
 
-    static void OnLightMoved( zCVobLight* light );
+    static void OnLightMoved( zCVob* light );
 
 private:
     void DrainPendingVobChanges();
