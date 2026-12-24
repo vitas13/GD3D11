@@ -207,6 +207,9 @@ struct HookedFunctionInfo {
     GenericDestructor original_zCVobDestructor = reinterpret_cast<GenericDestructor>(GothicMemoryLocations::zCVob::Destructor);
     //zCTex_D3DXTEX_BuildSurfaces original_zCTex_D3DXTEX_BuildSurfaces = reinterpret_cast<zCTex_D3DXTEX_BuildSurfaces>(GothicMemoryLocations::zCTexture::XTEX_BuildSurfaces);
     zCTextureLoadResourceData ofiginal_zCTextureLoadResourceData = reinterpret_cast<zCTextureLoadResourceData>(GothicMemoryLocations::zCTexture::LoadResourceData);
+#if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER)
+    GenericDestructor original_zCTextureDestructor = reinterpret_cast<GenericDestructor>(GothicMemoryLocations::zCTexture::Destructor);
+#endif
     zCThreadSuspendThread original_zCThreadSuspendThread = reinterpret_cast<zCThreadSuspendThread>(GothicMemoryLocations::zCThread::SuspendThread);
     //zCResourceManagerCacheOut original_zCResourceManagerCacheOut = reinterpret_cast<zCResourceManagerCacheOut>(GothicMemoryLocations::zCResourceManager::CacheOut);
     zCResourceManagerPurgeCaches original_zCResourceManagerPurgeCaches = reinterpret_cast<zCResourceManagerPurgeCaches>(GothicMemoryLocations::zCResourceManager::PurgeCaches);
