@@ -1476,6 +1476,7 @@ void GothicAPI::ResetVobs() {
     WaterWakes::Clear();
     SnowTracks::Clear();   // characters and prints of the old world
     FogZones::Reset();     // zone snapshot of the old world
+    EngineShortcuts::ForgetWorld();
 
     // Pending UI item previews hold raw mesh pointers into what gets deleted below.
     if ( Engine::GraphicsEngine ) Engine::GraphicsEngine->FlushUI2D();

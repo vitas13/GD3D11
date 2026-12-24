@@ -1,7 +1,12 @@
 #include "EngineShortcuts.h"
 #include "HookedFunctions.h"
+#include "EngineLifetime.h"
 #include "GothicAPI.h"
+#include "zCParticleFX.h"
+#include "zCTimer.h"
 #include "zCVob.h"
+
+#include <cfloat>
 
 #if defined( BUILD_GOTHIC_2_6_fix ) && !defined( BUILD_SPACER ) && !defined( BUILD_SPACER_NET )
 namespace {
@@ -121,17 +126,112 @@ namespace {
             s_Statistics = { now };
         }
     }
+
+    namespace FarParticles {
+        constexpr DWORD kListTickCall = 0x005AD658;
+        constexpr unsigned kInterval = 8;
+        constexpr float kMargin = 1000.0f;
+
+        struct Waiting {
+            float Time = 0.0f;
+            unsigned Frames = 0;
+            unsigned Pass = 0;
+        };
+
+        gtl::flat_hash_map<const void*, Waiting> s_Waiting;
+        const void* s_Ticked = nullptr;
+        DWORD s_PassTime = 0;
+        unsigned s_Pass = 0;
+        unsigned s_NextPhase = 0;
+
+        XMVECTOR XM_CALLCONV BoxDistanceSq( const zTBBox3D& box, FXMVECTOR point ) {
+            const XMVECTOR low = XMLoadFloat3( &box.Min );
+            const XMVECTOR high = XMLoadFloat3( &box.Max );
+            if ( !XMVector3LessOrEqual( low, high ) ) return XMVectorReplicate( FLT_MAX );
+            const XMVECTOR outside = XMVectorMax( XMVectorSubtract( low, point ), XMVectorSubtract( point, high ) );
+            return XMVector3LengthSq( XMVectorMax( outside, XMVectorZero() ) );
+        }
+
+        bool IsOutOfRange( zCParticleFX* fx ) {
+            const zCVob* vob = fx->GetConnectedVob();
+            if ( !vob || vob->GetSleepingMode() ) return false;
+            const float range = Engine::GAPI->GetRendererState().RendererSettings.VisualFXDrawRadius + kMargin;
+            const XMVECTOR rangeSq = XMVectorReplicate( range * range );
+            const XMVECTOR camera = Engine::GAPI->GetCameraPositionXM();
+            return XMVector3Greater( XMVector3LengthSq( XMVectorSubtract( vob->GetPositionWorldXM(), camera ) ), rangeSq )
+                && XMVector3Greater( BoxDistanceSq( vob->GetBBox(), camera ), rangeSq );
+        }
+
+        void TickOver( zCParticleFX* fx, float time ) {
+            zCTimer* timer = zCTimer::GetTimer();
+            const float frameTime = timer->frameTimeFloat;
+            timer->frameTimeFloat = time;
+            fx->UpdateTime();
+            s_Ticked = fx;
+            fx->UpdateParticleFX();
+            timer->frameTimeFloat = frameTime;
+            if ( s_Ticked ) fx->UpdateTime();
+            s_Ticked = nullptr;
+        }
+
+        void __fastcall TickListed( zCParticleFX* fx ) {
+            if ( !Proby::V[11] ) {
+                fx->UpdateParticleFX();
+                return;
+            }
+            ZoneScopedN( "EngineShortcuts::TickListedParticle" );
+            const zCTimer* timer = zCTimer::GetTimer();
+            if ( timer->totalTime != s_PassTime ) {
+                s_PassTime = timer->totalTime;
+                ++s_Pass;
+            }
+            const void* const key = fx;
+            auto entry = s_Waiting.find( key );
+            const bool waited = entry != s_Waiting.end() && entry->second.Time > 0.0f && entry->second.Pass + 1 == s_Pass;
+            const float time = waited ? entry->second.Time + timer->frameTimeFloat : timer->frameTimeFloat;
+            if ( IsOutOfRange( fx ) ) {
+                if ( entry == s_Waiting.end() )
+                    entry = s_Waiting.try_emplace( key, Waiting{ 0.0f, s_NextPhase++ % kInterval, 0 } ).first;
+                Waiting& waiting = entry->second;
+                waiting.Pass = s_Pass;
+                if ( ++waiting.Frames < kInterval ) {
+                    waiting.Time = time;
+                    return;
+                }
+                waiting.Frames = 0;
+                waiting.Time = 0.0f;
+            } else if ( entry != s_Waiting.end() ) {
+                s_Waiting.erase( entry );
+            }
+            if ( waited ) TickOver( fx, time );
+            else fx->UpdateParticleFX();
+        }
+
+        void Forget( const void* fx ) {
+            s_Waiting.erase( fx );
+            if ( s_Ticked == fx ) s_Ticked = nullptr;
+        }
+    }
 }
 
 void EngineShortcuts::Hook() {
     DetourAttachTyped( &ParticleBoxes::s_UpdateVisualDependencies, ParticleBoxes::HookedUpdateVisualDependencies );
     DetourAttachTyped( &ParticleBoxes::s_AdjustVob, ParticleBoxes::HookedAdjustVob );
+    PatchCall( FarParticles::kListTickCall, reinterpret_cast<DWORD>( &FarParticles::TickListed ) );
+    EngineLifetime::Subscribe( EngineLifetime::Kind::ParticleFX, 200, "EngineShortcuts",
+        []( EngineLifetime::Event, void* object, EngineLifetime::Handle, void* ) { FarParticles::Forget( object ); } );
 }
 
 void EngineShortcuts::Tick() {
     ParticleBoxes::LogStatistics();
+    if ( !Proby::V[11] && !FarParticles::s_Waiting.empty() ) FarParticles::s_Waiting.clear();
+}
+
+void EngineShortcuts::ForgetWorld() {
+    FarParticles::s_Waiting.clear();
 }
 #else
 void EngineShortcuts::Hook() {}
 void EngineShortcuts::Tick() {}
+void EngineShortcuts::ForgetWorld() {}
 #endif
