@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <mutex>
 #include <vector>
 
@@ -278,7 +279,13 @@ namespace Strefy {
 }
 
 namespace Proby {
-    int V[Count] = {};
+    int V[Count] = { 0, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 2 };
+
+    void Load() {
+        std::ifstream file( "system\\GD3D11\\watki.txt" );
+        for ( std::string line; std::getline( file, line ); ) Command( line );
+        Logging::Inf( "Thread switches: {}", Command( "" ) );
+    }
 
     std::string Command( const std::string& arg ) {
         int index = -1, value = 0;

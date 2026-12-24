@@ -160,6 +160,7 @@ namespace Engine {
             } );
 
         // Create threadpool
+        Proby::Load();
         RenderingThreadPool = new ThreadPool(L"GD3D11-Render");
         WorkerThreadPool = new ThreadPool(L"GD3D11-Worker");
     }

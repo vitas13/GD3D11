@@ -70,6 +70,7 @@ namespace Strefy {
 namespace Proby {
     constexpr int Count = 64;
     extern int V[Count];
+    void Load();
     std::string Command( const std::string& arg );
 }
 
