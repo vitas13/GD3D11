@@ -106,6 +106,7 @@ public:
 
             if ( vobHasMoved ) {
                 Engine::GAPI->OnVobMoved( thisptr );
+                if ( thisptr->MayBeDecal() ) Engine::GAPI->OnDecalMoved( thisptr );
             }
 
         hook_outfunc
@@ -133,6 +134,8 @@ public:
 
         if ( vobHasMoved && transformChanged_hint )
             Engine::GAPI->OnVobMoved( thisptr );
+        if ( vobHasMoved && thisptr->MayBeDecal() )
+            Engine::GAPI->OnDecalMoved( thisptr );
 
         hook_outfunc
     }
@@ -215,6 +218,15 @@ public:
     /** Returns the visual saved in this vob */
     zCVisual* GetMainVisual() const {
         return reinterpret_cast<zCVisual*( __fastcall* )( const zCVob* )>( GothicMemoryLocations::zCVob::GetVisual )( this );
+    }
+
+    bool MayBeDecal() const {
+        const zCVisual* visual = GetMainVisual();
+#if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER)
+        return visual && *reinterpret_cast<const DWORD*>(visual) == GothicMemoryLocations::zCDecal::VTable;
+#else
+        return visual != nullptr;
+#endif
     }
 
     /** Returns the name of this vob */

@@ -1530,6 +1530,7 @@ void GothicAPI::ResetVobs() {
     DynamicMeshVobs.clear();   // non-owning, aliases VobMap's VobInfo* -- deleted below via VobMap, not here
     State->FloatingVobs.clear();   // likewise
     DecalVobs.clear();
+    NearDecals.Valid = false;
     State->VobsByVisual.clear();
     State->VobsByVisualKey.clear();
     State->SkeletalVobMap.clear();
@@ -2525,6 +2526,46 @@ static bool DecalSortcmpFunc( const std::pair<zCVob*, float>& a, const std::pair
     return a.second > b.second; // Back to front
 }
 
+void GothicAPI::RefreshNearDecals() {
+    constexpr float kMargin = 1500.0f;
+    constexpr float kMaxDrift = 1400.0f;
+    constexpr size_t kMaxAge = 64;
+
+    const XMVECTOR camPos = GetCameraPositionXM();
+    const float range = RendererState.RendererSettings.VisualFXDrawRadius;
+    float driftSq;
+    XMStoreFloat( &driftSq, XMVector3LengthSq( camPos - XMLoadFloat3( &NearDecals.Center ) ) );
+    if ( NearDecals.Valid && NearDecals.Range == range && driftSq <= kMaxDrift * kMaxDrift && FrameNumber - NearDecals.Frame < kMaxAge ) return;
+
+    ZoneScopedN( "GothicAPI::RefreshNearDecals" );
+    const float reach = std::abs( range ) + kMargin;
+    NearDecals.Indices.clear();
+    for ( size_t i = 0; i < DecalVobs.size(); ++i ) {
+        const zCVob* const vob = DecalVobs[i].Get();
+        if ( !vob ) {
+            DropDeadEffectRef( DecalVobs, i--, "DecalVobs" );
+            continue;
+        }
+        float distanceSq;
+        XMStoreFloat( &distanceSq, XMVector3LengthSq( vob->GetPositionWorldXM() - camPos ) );
+        if ( distanceSq > reach * reach ) continue;
+        NearDecals.Indices.push_back( static_cast<uint32_t>( i ) );
+    }
+    XMStoreFloat3( &NearDecals.Center, camPos );
+    NearDecals.Range = range;
+    NearDecals.Frame = FrameNumber;
+    NearDecals.Valid = true;
+}
+
+void GothicAPI::OnDecalMoved( zCVob* vob ) {
+    if ( !NearDecals.Valid ) return;
+    const auto moved = std::ranges::find( DecalVobs, vob, &TrackedVobRef::Vob );
+    if ( moved == DecalVobs.end() ) return;
+    const uint32_t index = static_cast<uint32_t>( moved - DecalVobs.begin() );
+    const auto at = std::ranges::lower_bound( NearDecals.Indices, index );
+    if ( at == NearDecals.Indices.end() || *at != index ) NearDecals.Indices.insert( at, index );
+}
+
 /** Gets a list of visible decals */
 void GothicAPI::GetVisibleDecalList( std::vector<zCVob*>& decals ) {
     ZoneScopedN( "GothicAPI::GetVisibleDecalList" );
@@ -2533,10 +2574,15 @@ void GothicAPI::GetVisibleDecalList( std::vector<zCVob*>& decals ) {
 
     float vVfxRangeSq = RendererState.RendererSettings.VisualFXDrawRadius * RendererState.RendererSettings.VisualFXDrawRadius;
     float dist;
-    for ( size_t decalIdx = 0; decalIdx < DecalVobs.size(); ++decalIdx ) {
+    if ( Proby::V[7] ) RefreshNearDecals();
+    const bool verifyNear = Proby::V[7] == 2;
+    const bool nearOnly = Proby::V[7] && !verifyNear;
+    for ( size_t n = 0; n < ( nearOnly ? NearDecals.Indices.size() : DecalVobs.size() ); ++n ) {
+        const size_t decalIdx = nearOnly ? NearDecals.Indices[n] : n;
         zCVob* const it = DecalVobs[decalIdx].Get();
         if ( !it ) {
-            DropDeadEffectRef( DecalVobs, decalIdx--, "DecalVobs" );
+            NearDecals.Valid = false;
+            if ( !nearOnly ) DropDeadEffectRef( DecalVobs, n--, "DecalVobs" );
             continue;
         }
         // Cheapest test first: hidden decals skip the distance and frustum tests.
@@ -2550,6 +2596,9 @@ void GothicAPI::GetVisibleDecalList( std::vector<zCVob*>& decals ) {
             continue;
         }
 
+        static int missedDecals = 0;
+        if ( verifyNear && !std::ranges::binary_search( NearDecals.Indices, decalIdx ) && ++missedDecals <= 20 )
+            Logging::Err( "The near decal list misses visible decal {} at distance {:.0f}", decalIdx, std::sqrt( dist ) );
         decalDistances.emplace_back( it, dist );
     }
 
@@ -3069,6 +3118,7 @@ void GothicAPI::UnlinkEffectVob( zCVob* vob ) {
     if ( auto dit = std::ranges::find_if( DecalVobs, same ); dit != DecalVobs.end() ) {
         *dit = DecalVobs.back();
         DecalVobs.pop_back();
+        NearDecals.Valid = false;
     }
 }
 
@@ -3382,6 +3432,7 @@ void GothicAPI::OnAddVob( zCVob* vob, zCWorld* world ) {
             break;
         } else if ( ext == ".TGA" ) {
             DecalVobs.emplace_back( vob );
+            NearDecals.Valid = false;
             break;
         }
     }
