@@ -6740,7 +6740,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
         currentFrustum = &alwaysContainingFrustum;
     }
 
-    if ( renderState.RendererSettings.DrawWorldMesh ) {
+    if ( renderState.RendererSettings.DrawWorldMesh && !params.StaticsRecorded ) {
         TracyD3D11ZoneCGX( "Shadows::DrawWorldMesh" );
         auto _1 = RecordGraphicsEvent( GE_NAME( "Shadows::DrawWorldMesh" ) );
 
@@ -6767,7 +6767,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
     }
 
     const bool isCloseCascade = params.CascadeIndex < std::clamp(renderState.RendererSettings.NumShadowCascades, 1, 3);
-    if ( renderState.RendererSettings.DrawVOBs ) {
+    if ( renderState.RendererSettings.DrawVOBs && !params.StaticsRecorded ) {
         ZoneScopedN( "Shadows::DrawVOBs" );
 
         static std::vector<VobInfo*> potentialCasters;

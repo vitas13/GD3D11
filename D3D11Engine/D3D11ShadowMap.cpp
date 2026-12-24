@@ -14,6 +14,8 @@
 #include "D3D11PfxRenderer.h"
 #include "D3D11ShaderManager.h"
 #include "D3D11GraphicsEngine.h"
+#include "D3D11ShadowRecorder.h"
+#include "ThreadPool.h"
 #include "LightingResourceLog.h"
 #include "D3D11PipelineStateCache.h"
 #include "zCCamera.h"
@@ -712,9 +714,11 @@ XRESULT D3D11ShadowMap::PrepareRender()
         m_ForceFullCascadeUpdate = false;
     }
 
-    if ( settings.ThreadedShadowCulling ) {
+    m_Recording = PrepareRecorder( numCascades, isOutdoor );
+    if ( settings.ThreadedShadowCulling || m_Recording ) {
         std::lock_guard<LockableBase( std::mutex )> lock( m_CullingJobsMutex );
         m_ShadowCullingJobs.clear();
+        ThreadPool& pool = m_Recording ? *m_RecorderPool : *Engine::WorkerThreadPool;
 
         for ( size_t i = 0; i < static_cast<size_t>(numCascades); i++ ) {
             m_RenderQueues[i]->Reset();
@@ -722,7 +726,7 @@ XRESULT D3D11ShadowMap::PrepareRender()
                 continue; // Skip culling for this cascade if we're not updating it this frame
             }
 
-            m_ShadowCullingJobs.push_back( Engine::WorkerThreadPool->enqueue( []( const std::stop_token& token, D3D11ShadowMap* _this, size_t idx ) {
+            m_ShadowCullingJobs.push_back( pool.enqueue( []( const std::stop_token& token, D3D11ShadowMap* _this, size_t idx ) {
                 if ( token.stop_requested() ) {
                     return;
                 }
@@ -756,6 +760,8 @@ XRESULT D3D11ShadowMap::PrepareRender()
                 ctx.drawFlags.CollectLights = false;
 
                 Engine::GAPI->CollectVisibleVobs( ctx );
+                if ( _this->m_Recording )
+                    _this->m_Recorder->Record( static_cast<int>( idx ), _this->m_RenderQueues[idx]->GetVobs() );
 
             }, this, i ).future );
         }
@@ -927,6 +933,79 @@ XRESULT D3D11ShadowMap::PrepareRender()
     }
 
     return XR_SUCCESS;
+}
+
+bool D3D11ShadowMap::PrepareRecorder( int numCascades, bool isOutdoor ) {
+    if ( Proby::V[2] == 0 || !isOutdoor || m_useAtlas || !m_cascadedShadowMap ) return false;
+
+    if ( !m_Recorder ) m_Recorder = std::make_unique<D3D11ShadowRecorder>();
+    if ( !m_RecorderPool ) m_RecorderPool = std::make_unique<ThreadPool>( L"Shadow", 3 );
+
+    D3D11ShadowRecorder::Request request;
+    request.Cameras = &m_CascadeCRs;
+    request.NumCascades = numCascades;
+    request.Position = m_WorldShadowPos;
+    request.Skeletals = Proby::V[2] > 1;
+    for ( int i = 0; i < numCascades; ++i )
+        request.Targets[i] = { GetCascadeDSV( static_cast<UINT>( i ) ), GetCascadePixelSize( static_cast<UINT>( i ) ) };
+    return m_Recorder->Prepare( *static_cast<D3D11GraphicsEngine*>( Engine::GraphicsEngine ), request );
+}
+
+void D3D11ShadowMap::CompareRecordedCascade( int cascadeIndex, const RenderShadowmapsParams& params ) {
+    ID3D11Texture2D* source = m_cascadedShadowMap->GetTexture();
+    D3D11_TEXTURE2D_DESC desc;
+    source->GetDesc( &desc );
+    desc.ArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> copies[2];
+    for ( auto& copy : copies ) {
+        if ( FAILED( m_device->CreateTexture2D( &desc, nullptr, copy.GetAddressOf() ) ) ) {
+            Logging::Err( "ShadowCompare: could not create a staging texture" );
+            return;
+        }
+    }
+
+    const UINT slice = D3D11CalcSubresource( 0, static_cast<UINT>( cascadeIndex ), 1 );
+    m_context->OMSetRenderTargets( 0, nullptr, nullptr );
+    m_context->CopySubresourceRegion( copies[0].Get(), 0, 0, 0, 0, source, slice, nullptr );
+    RenderShadowmaps( params );
+    m_context->OMSetRenderTargets( 0, nullptr, nullptr );
+    m_context->CopySubresourceRegion( copies[1].Get(), 0, 0, 0, 0, source, slice, nullptr );
+
+    D3D11_MAPPED_SUBRESOURCE mapped[2] = {};
+    for ( int i = 0; i < 2; ++i ) {
+        if ( FAILED( m_context->Map( copies[i].Get(), 0, D3D11_MAP_READ, 0, &mapped[i] ) ) ) {
+            Logging::Err( "ShadowCompare: could not read the staging texture back" );
+            if ( i ) m_context->Unmap( copies[0].Get(), 0 );
+            return;
+        }
+    }
+    size_t covered = 0, different = 0, visible = 0, missing = 0;
+    float largest = 0.0f;
+    UINT minX = desc.Width, maxX = 0, minY = desc.Height, maxY = 0;
+    for ( UINT y = 0; y < desc.Height; ++y ) {
+        const float* recorded = reinterpret_cast<const float*>( static_cast<const uint8_t*>( mapped[0].pData ) + y * mapped[0].RowPitch );
+        const float* reference = reinterpret_cast<const float*>( static_cast<const uint8_t*>( mapped[1].pData ) + y * mapped[1].RowPitch );
+        for ( UINT x = 0; x < desc.Width; ++x ) {
+            covered += reference[x] < 1.0f;
+            const float difference = std::abs( recorded[x] - reference[x] );
+            if ( difference == 0.0f ) continue;
+            ++different;
+            visible += difference > 0.0001f;
+            missing += recorded[x] > reference[x];
+            largest = std::max( largest, difference );
+            minX = std::min( minX, x ); maxX = std::max( maxX, x );
+            minY = std::min( minY, y ); maxY = std::max( maxY, y );
+        }
+    }
+    m_context->Unmap( copies[0].Get(), 0 );
+    m_context->Unmap( copies[1].Get(), 0 );
+    Logging::Inf( "ShadowCompare: cascade {}, {} of {} texels covered, {} differ, {} by more than 0.0001, {} farther than the reference, largest {:.6f}, box {},{} - {},{}",
+        cascadeIndex, covered, static_cast<size_t>( desc.Width ) * desc.Height, different, visible, missing, largest, minX, minY, maxX, maxY );
 }
 
 // Computes cascade splits using a interpolation between uniform and logarithmic splits, additionally modified by a bias factor.
@@ -1150,6 +1229,22 @@ XRESULT D3D11ShadowMap::DrawWorldShadow( )
             renderParams.CascadeSplits = m_CascadeSplits;
             renderParams.CascadeCameraReplacements = &m_CascadeCRs;
 
+            if ( m_Recording ) {
+                ID3D11ShaderResourceView* noShadowMap = nullptr;
+                m_context->PSSetShaderResources( TX_ShadowmapArray, 1, &noShadowMap );
+                if ( m_Recorder->Submit( cascadeIdx, m_context.Get() ) ) {
+                    NoteCascadeAnimatedCasters( cascadeIdx, m_Recorder->HasAnimatedCasters( cascadeIdx ) );
+                    if ( Proby::V[3] ) CompareRecordedCascade( cascadeIdx, renderParams );
+                    if ( m_Recorder->HoldsSkeletals() ) {
+                        Engine::GAPI->SetCameraReplacementPtr( nullptr );
+                        m_RenderQueues[cascadeIdx]->Reset();
+                        continue;
+                    }
+                    renderParams.StaticsRecorded = true;
+                    renderParams.SkipClear = true;
+                }
+            }
+
             // Atlas path: clear only this cascade's rect, then render into it.
             if ( m_useAtlas && m_shadowAtlas ) {
                 ClearAtlasCascade( static_cast<UINT>(cascadeIdx), atlasClearValue );
@@ -1162,6 +1257,13 @@ XRESULT D3D11ShadowMap::DrawWorldShadow( )
 
             Engine::GAPI->SetCameraReplacementPtr( nullptr );
             m_RenderQueues[cascadeIdx]->Reset();
+        }
+
+        if ( m_Recording ) {
+            m_context->OMSetRenderTargets( 0, nullptr, nullptr );
+            Engine::GAPI->ResetWorldTransform();
+            Engine::GAPI->GetRendererState().GraphicsState.FF_AlphaRef = 170.0f / 255.0f;
+            Proby::V[3] = 0;
         }
     }
 

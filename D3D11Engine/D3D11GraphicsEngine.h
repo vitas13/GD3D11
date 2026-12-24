@@ -99,6 +99,7 @@ struct AlphaMeshData {
 };
 
 class D3D11GraphicsEngine : public D3D11GraphicsEngineBase {
+    friend class D3D11ShadowRecorder;
 public:
     D3D11GraphicsEngine();
     ~D3D11GraphicsEngine() override;

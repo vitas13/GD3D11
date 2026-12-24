@@ -31,6 +31,8 @@ struct ID3D11SamplerState;
 class zCVob;
 class zCVobLight;
 class GSky;
+class D3D11ShadowRecorder;
+class ThreadPool;
 
 enum PS_DS_AtmosphericScatteringSlots {
     TX_ShadowmapArray = 3,
@@ -78,6 +80,8 @@ struct RenderShadowmapsParams {
 
     // Grass is not a rain blocker - the rain shadowmap must not see it (see D3D11Effect::DrawRainShadowmap)
     bool DrawVegetation = true;
+
+    bool StaticsRecorded = false;
 };
 
 class D3D11ShadowMap {
@@ -247,4 +251,11 @@ private:
 
     TracyLockable(std::mutex, m_CullingJobsMutex);
     std::vector<std::future<void>> m_ShadowCullingJobs;
+
+    bool PrepareRecorder( int numCascades, bool isOutdoor );
+    void CompareRecordedCascade( int cascadeIndex, const RenderShadowmapsParams& params );
+
+    std::unique_ptr<D3D11ShadowRecorder> m_Recorder;
+    std::unique_ptr<ThreadPool> m_RecorderPool;
+    bool m_Recording = false;
 };

@@ -395,6 +395,7 @@ struct MeshVisualInfo : public BaseVisualInfo {
     };
     ListedFlag Listed;
     static std::vector<MeshVisualInfo*> ActiveVisuals;
+    std::array<uint32_t, MAX_CSM_CASCADES> ShadowBatch = {};
 
     std::map<MeshKey, std::vector<MeshInfo*>, cmpMeshKey> MeshesByTexture;
 

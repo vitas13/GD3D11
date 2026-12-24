@@ -21,6 +21,7 @@ public:
 
     /** Returns the inputlayout */
     Microsoft::WRL::ComPtr<ID3D11InputLayout> GetInputLayout() const { return InputLayout.Get(); }
+    Microsoft::WRL::ComPtr<ID3D11InputLayout> GetNoMotionLayout() const { return AltInputLayout.Get(); }
 
     void BindResource(StringID name, ID3D11ShaderResourceView* srv) override;
     void BindSampler(StringID name, ID3D11SamplerState* sampler) override;
