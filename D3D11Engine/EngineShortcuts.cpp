@@ -212,12 +212,29 @@ namespace {
             if ( s_Ticked == fx ) s_Ticked = nullptr;
         }
     }
+
+    namespace MovementRays {
+        constexpr DWORD kPathRayCall = 0x005511E6;
+        constexpr DWORD kTraceRayNearestHit = 0x00621FA0;
+
+        using TraceRayNearestHitFn = int( __fastcall* )( void*, const XMFLOAT3*, const XMFLOAT3*, zCVob*, int );
+
+        bool IsZero( const XMFLOAT3* ray ) {
+            return ( ( At<DWORD>( ray, 0 ) | At<DWORD>( ray, 4 ) | At<DWORD>( ray, 8 ) ) & 0x7FFFFFFF ) == 0;
+        }
+
+        int __fastcall TracePath( void* world, const XMFLOAT3* origin, const XMFLOAT3* ray, zCVob* ignored, int flags ) {
+            if ( Proby::V[12] && IsZero( ray ) ) return 0;
+            return reinterpret_cast<TraceRayNearestHitFn>( kTraceRayNearestHit )( world, origin, ray, ignored, flags );
+        }
+    }
 }
 
 void EngineShortcuts::Hook() {
     DetourAttachTyped( &ParticleBoxes::s_UpdateVisualDependencies, ParticleBoxes::HookedUpdateVisualDependencies );
     DetourAttachTyped( &ParticleBoxes::s_AdjustVob, ParticleBoxes::HookedAdjustVob );
     PatchCall( FarParticles::kListTickCall, reinterpret_cast<DWORD>( &FarParticles::TickListed ) );
+    PatchCall( MovementRays::kPathRayCall, reinterpret_cast<DWORD>( &MovementRays::TracePath ) );
     EngineLifetime::Subscribe( EngineLifetime::Kind::ParticleFX, 200, "EngineShortcuts",
         []( EngineLifetime::Event, void* object, EngineLifetime::Handle, void* ) { FarParticles::Forget( object ); } );
 }
