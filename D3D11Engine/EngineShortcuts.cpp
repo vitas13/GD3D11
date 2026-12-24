@@ -229,6 +229,47 @@ namespace {
         }
     }
 
+    namespace HeroFloor {
+        constexpr DWORD kCalcStateVarsCall = 0x0050E787;
+        constexpr DWORD kCalcStateVars = 0x0050E440;
+        constexpr DWORD kCharacterCollisionVtbl = 0x0083B5A8;
+        constexpr size_t kAiVob = 0x64;
+        constexpr size_t kFloorHeight = 0xC0;
+        constexpr size_t kFloorPolygon = 0xD0;
+        constexpr size_t kStateFlags = 0xDC;
+        constexpr BYTE kStateOutdated = 0x04;
+
+        using CalcStateVarsFn = void( __fastcall* )( void* );
+        const CalcStateVarsFn s_CalcStateVars = reinterpret_cast<CalcStateVarsFn>( kCalcStateVars );
+        bool s_NewWorld = false;
+
+        void* HeroCollision( const void* ai ) {
+            zCVob* vob = At<zCVob*>( ai, kAiVob );
+            if ( !vob || vob != Engine::GAPI->GetPlayerVob() || !vob->GetHomeWorld() ) return nullptr;
+            void* collision = At<void*>( vob, ParticleBoxes::kVobCollisionObject );
+            return collision && At<DWORD>( collision, 0 ) == kCharacterCollisionVtbl ? collision : nullptr;
+        }
+
+        void __fastcall CalcStateVars( void* ai ) {
+            void* collision = s_NewWorld ? HeroCollision( ai ) : nullptr;
+            if ( !collision ) return s_CalcStateVars( ai );
+            s_NewWorld = false;
+            const float height = At<float>( collision, kFloorHeight );
+            const void* polygon = At<void*>( collision, kFloorPolygon );
+            const bool outdated = ( At<BYTE>( collision, kStateFlags ) & kStateOutdated ) != 0;
+            if ( Proby::V[23] ) At<BYTE>( collision, kStateFlags ) |= kStateOutdated;
+            s_CalcStateVars( ai );
+            Logging::Inf( "Hero's floor in the new world: kept from before {} (y {}, polygon {}), now y {}, polygon {}",
+                outdated ? "no" : "yes", height, polygon, At<float>( collision, kFloorHeight ), At<void*>( collision, kFloorPolygon ) );
+        }
+
+        bool IsOriginalCall() {
+            int offset;
+            memcpy( &offset, reinterpret_cast<const void*>( kCalcStateVarsCall + 1 ), sizeof( offset ) );
+            return *reinterpret_cast<const BYTE*>( kCalcStateVarsCall ) == 0xE8 && kCalcStateVarsCall + 5 + offset == kCalcStateVars;
+        }
+    }
+
     namespace StatusHook {
         constexpr DWORD kUpdatePlayerStatus = 0x006C3140;
         constexpr BYTE kPrologue[] = { 0x64, 0xA1, 0x00, 0x00, 0x00, 0x00 };
@@ -348,6 +389,7 @@ void EngineShortcuts::Hook() {
     DetourAttachTyped( &ParticleBoxes::s_AdjustVob, ParticleBoxes::HookedAdjustVob );
     PatchCall( FarParticles::kListTickCall, reinterpret_cast<DWORD>( &FarParticles::TickListed ) );
     PatchCall( MovementRays::kPathRayCall, reinterpret_cast<DWORD>( &MovementRays::TracePath ) );
+    if ( HeroFloor::IsOriginalCall() ) PatchCall( HeroFloor::kCalcStateVarsCall, reinterpret_cast<DWORD>( &HeroFloor::CalcStateVars ) );
     EngineLifetime::Subscribe( EngineLifetime::Kind::ParticleFX, 200, "EngineShortcuts",
         []( EngineLifetime::Event, void* object, EngineLifetime::Handle, void* ) { FarParticles::Forget( object ); } );
 }
@@ -360,6 +402,7 @@ void EngineShortcuts::Tick() {
 
 void EngineShortcuts::ForgetWorld() {
     FarParticles::s_Waiting.clear();
+    HeroFloor::s_NewWorld = true;
 }
 #else
 void EngineShortcuts::Hook() {}
