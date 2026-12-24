@@ -11,6 +11,7 @@ ThreadPool::ThreadPool(const wchar_t* poolIdentifier, size_t threads)
             [](ThreadPool* pool, size_t workerId, const std::wstring& descriptionPrefix)
             {
                 SetThreadDescription( GetCurrentThread(), (descriptionPrefix+std::to_wstring(workerId)).c_str() );
+                int appliedPriority = 0;
                 for (;;)
                 {
                     std::move_only_function<void()> task;
@@ -32,6 +33,10 @@ ThreadPool::ThreadPool(const wchar_t* poolIdentifier, size_t threads)
                         pool->tasks.pop();
                     }
 
+                    if ( const int wanted = pool->priority.load( std::memory_order_relaxed ); wanted != appliedPriority ) {
+                        SetThreadPriority( GetCurrentThread(), wanted );
+                        appliedPriority = wanted;
+                    }
                     {
                         ZoneScopedN( "ThreadPool Worker Task" );
                         task();

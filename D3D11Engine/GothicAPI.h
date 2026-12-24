@@ -1305,6 +1305,7 @@ private:
     bool MatchesCameraCollection();
     bool TakeCameraVobs( class LegacyRenderQueueProxy& queue, const RndCullContext& ctx, const zCVob* focusVob );
     void CollectLeafLights( const RndCullContext& ctx, const std::vector<RndCullContext::LightLeaf>& leaves );
+    void CheckCameraCollection( const class LegacyRenderQueueProxy& queue, const RndCullContext& ctx );
     void RunCameraVobJob();
     void RunCameraRangeJob();
     uint32_t WorldGeneration = 1;   // GetWorldGeneration

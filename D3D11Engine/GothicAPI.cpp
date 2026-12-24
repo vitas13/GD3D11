@@ -5327,6 +5327,7 @@ void GothicAPI::WaitForCameraCollection() {
 void GothicAPI::StartCameraCollection() {
     CameraCollection& c = Camera();
     WaitForCameraCollection();
+    Engine::RenderingThreadPool->setPriority( Proby::V[22] );
     if ( c.VobsPending ) DropMainViewInstances();
     c.VobsPending = c.RangesPending = false;
 
@@ -5455,7 +5456,34 @@ bool GothicAPI::TakeCameraVobs( LegacyRenderQueueProxy& queue, const RndCullCont
     lights.drawFlags.DrawVOBs = false;
     lights.drawFlags.CollectMobs = false;
     CollectLeafLights( lights, c.LightLeaves );
+    if ( Proby::V[21] ) {
+        Proby::V[21] = 0;
+        CheckCameraCollection( queue, ctx );
+    }
     return true;
+}
+
+void GothicAPI::CheckCameraCollection( const LegacyRenderQueueProxy& queue, const RndCullContext& ctx ) {
+    std::vector<VobInfo*> vobs;
+    std::vector<VobLightInfo*> lights;
+    std::vector<SkeletalVobInfo*> mobs;
+    LegacyRenderQueueProxy reference( vobs, lights, mobs );
+    RndCullContext check = ctx;
+    check.queue = &reference;
+    check.portalCuller = Camera().Context.portalCuller;
+    CollectVisibleVobs( check );
+
+    auto differences = []( auto a, auto b ) {
+        std::ranges::sort( a );
+        std::ranges::sort( b );
+        decltype( a ) result;
+        std::ranges::set_symmetric_difference( a, b, std::back_inserter( result ) );
+        return result.size();
+    };
+    Logging::Inf( "CameraCheck: vobs {} ({} differ), mobs {} ({} differ), lights {} ({} differ), transparent {} against {}, order {}",
+        vobs.size(), differences( queue.vobs, vobs ), mobs.size(), differences( queue.skeltalVobs, mobs ),
+        lights.size(), differences( queue.lights, lights ), queue.transparent.size(), reference.transparent.size(),
+        queue.vobs == vobs && queue.skeltalVobs == mobs && queue.lights == lights ? "same" : "changed" );
 }
 
 void GothicAPI::CollectVisibleVobs( 

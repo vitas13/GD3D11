@@ -70,6 +70,7 @@ public:
     ~ThreadPool();
 
     size_t getNumThreads() { return numThreads; }
+    void setPriority( int value ) { priority.store( value, std::memory_order_relaxed ); }
 
     bool getIsBusy();
 
@@ -81,6 +82,7 @@ private:
     std::queue<std::pair<std::move_only_function<void()>, std::stop_source>> tasks;
 
     std::atomic_int activeTasks{0};
+    std::atomic_int priority{0};
     std::mutex queue_mutex;
     std::condition_variable condition;
     bool stop;
