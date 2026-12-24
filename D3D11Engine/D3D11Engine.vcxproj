@@ -1229,6 +1229,7 @@ copy "$(OutDir)$(TargetName).pdb" "$(G1_SYSTEM_PATH)\ddraw.pdb"</Command>
     <ClInclude Include="D3D11Ocean.h" />
     <ClInclude Include="EngineShortcuts.h" />
     <ClInclude Include="WaterSwim.h" />
+    <ClInclude Include="EngineSSE.h" />
     <ClInclude Include="WaterWakes.h" />
     <ClInclude Include="SnowTracks.h" />
     <ClInclude Include="SnowTrackMap.h" />
@@ -1707,6 +1708,7 @@ copy "$(OutDir)$(TargetName).pdb" "$(G1_SYSTEM_PATH)\ddraw.pdb"</Command>
     <ClCompile Include="D3D11PFX_ASSAO.cpp" />
     <ClCompile Include="EngineShortcuts.cpp" />
     <ClCompile Include="WaterSwim.cpp" />
+    <ClCompile Include="EngineSSE.cpp" />
     <ClCompile Include="WaterWakes.cpp" />
     <ClCompile Include="SnowTracks.cpp" />
     <ClCompile Include="SnowTrackMap.cpp" />
