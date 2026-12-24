@@ -170,11 +170,19 @@ public:
 
     /** The current animation frame; while a time-animated one is still loading, the last ready frame of its cycle */
     zCTexture* GetAniTexture() {
-        zCTexture* current = reinterpret_cast<zCTexture*( __fastcall* )( zCMaterial* )>( GothicMemoryLocations::zCMaterial::GetAniTexture )( this );
+        const bool indexed = Proby::V[6] && zCTexture::AniFramesIndexable;
+        if ( indexed && !HasAnimatedTexture() ) return GetTextureSingle();
+        zCTexture* current = indexed ? GetIndexedAniTexture()
+            : reinterpret_cast<zCTexture*( __fastcall* )( zCMaterial* )>( GothicMemoryLocations::zCMaterial::GetAniTexture )( this );
         zCTexture* base = GetTextureSingle();
         const zCTexAniCtrl* ani = GetTexAniCtrl();
         if ( !current || !base || ani->GetFps() <= 0.0f || !HasAnimatedTexture() ) return current;
         return base->ReadyAniFrame( current, ani->GetChannel(), !ani->IsOneShot() );
+    }
+
+    zCTexture* GetIndexedAniTexture() {
+        if ( GetTexAniCtrl()->GetFps() > 0.0f ) GetTexAniCtrl()->AdvanceAni( GetTextureSingle() );
+        return GetTextureSingle()->GetIndexedAniTexture();
     }
 
     struct MaterialFlags {

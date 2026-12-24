@@ -784,6 +784,7 @@ struct GothicMemoryLocations {
         //static const unsigned int Load = 0x005F4360;
 
         static const unsigned int PrecacheTexAniFrames = 0x005F3660;
+        static const unsigned int Destructor = 0x005F34A0;
     };
 
     struct zCResourceManager {

@@ -8,6 +8,80 @@ namespace {
         TextureStreamer::Resident resident;
         if ( TextureStreamer::Request( tex, resident ) == TextureStreamer::Result::NotStreamed ) tex->CacheIn( 0.6f );
     }
+
+    constexpr int kMinIndexedAniFrame = 16;
+
+    struct AniFrameIndex {
+        std::atomic<const zCTexture*> First{ nullptr };
+        int Channel = 0;
+        std::vector<zCTexture*> Frames;
+    };
+    std::array<AniFrameIndex, 16> g_AniFrameIndices;
+
+    zCTexture* WalkAniFrames( zCTexture* tex, int channel, int steps ) {
+        for ( int i = 0; i < steps; ++i ) {
+            zCTexture* const next = tex->GetNextAni()[channel];
+            if ( !next ) break;
+            tex = next;
+        }
+        return tex;
+    }
+
+    AniFrameIndex* FindAniFrameIndex( zCTexture* first, int channel ) {
+        AniFrameIndex* unused = nullptr;
+        for ( AniFrameIndex& index : g_AniFrameIndices ) {
+            const zCTexture* const owner = index.First.load( std::memory_order_acquire );
+            if ( owner == first && index.Channel == channel ) return &index;
+            if ( !owner && !unused ) unused = &index;
+        }
+        if ( unused ) {
+            unused->Channel = channel;
+            unused->Frames.assign( 1, first );
+            unused->First.store( first, std::memory_order_release );
+        }
+        return unused;
+    }
+
+    zCTexture* AniFrameAt( zCTexture* first, int channel, int frame ) {
+        if ( frame < kMinIndexedAniFrame || GetCurrentThreadId() != Engine::GAPI->GetMainThreadID() ) return WalkAniFrames( first, channel, frame );
+        AniFrameIndex* const index = FindAniFrameIndex( first, channel );
+        if ( !index ) return WalkAniFrames( first, channel, frame );
+
+        const size_t wanted = static_cast<size_t>( frame );
+        std::vector<zCTexture*>& frames = index->Frames;
+        if ( wanted >= frames.size() ) {
+            ZoneScopedN( "zCTexture::IndexAniFrames" );
+            while ( wanted >= frames.size() ) {
+                zCTexture* const next = frames.back()->GetNextAni()[channel];
+                if ( !next ) break;
+                frames.push_back( next );
+            }
+        }
+        return frames[std::min( wanted, frames.size() - 1 )];
+    }
+}
+
+void __fastcall zCTexture::Hooked_Destructor( zCTexture* thisptr ) {
+    for ( AniFrameIndex& index : g_AniFrameIndices )
+        if ( index.First.load( std::memory_order_acquire ) == thisptr ) index.First.store( nullptr, std::memory_order_release );
+#if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER)
+    HookedFunctions::OriginalFunctions.original_zCTextureDestructor( thisptr );
+#endif
+}
+
+zCTexture* zCTexture::GetIndexedAniTexture() {
+    const int* numAniFrames = GetNumAniFrames();
+    const int* actAniFrame = GetActAniFrame();
+    zCTexture* tex = this;
+    for ( int i = 0; i < zTEX_MAX_ANIS; ++i )
+        if ( numAniFrames[i] != 0 ) tex = AniFrameAt( tex, i, actAniFrame[i] );
+
+    if ( Proby::V[6] != 2 ) return tex;
+    zCTexture* const walked = GetAniTexture();
+    static int wrongFrames = 0;
+    if ( walked != tex && ++wrongFrames <= 20 )
+        Logging::Err( "Frame index of {}: frame {} is not the one the chain walk finds", GetNameView(), actAniFrame[0] );
+    return walked;
 }
 
 bool zCTexture::IsReadyForDraw() {

@@ -27,6 +27,9 @@ public:
     static void Hook() {
         //DetourAttachTyped( &HookedFunctions::OriginalFunctions.original_zCTex_D3DXTEX_BuildSurfaces, hooked_XTEX_BuildSurfaces  );
         DetourAttachTyped( &HookedFunctions::OriginalFunctions.ofiginal_zCTextureLoadResourceData, hooked_LoadResourceData  );
+#if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER)
+        AniFramesIndexable = DetourAttachTyped( &HookedFunctions::OriginalFunctions.original_zCTextureDestructor, Hooked_Destructor ) == NO_ERROR;
+#endif
 
         zCTextureCacheHack::NumNotCachedTexturesInFrame = 0;
         zCTextureCacheHack::ForceCacheIn = false;
@@ -141,6 +144,10 @@ public:
         return tex;
     }
     
+    static inline bool AniFramesIndexable = false;
+    static void __fastcall Hooked_Destructor( zCTexture* thisptr );
+    zCTexture* GetIndexedAniTexture();
+
     /** Cached in with its GPU surface (or streamed copy) ready to bind; any thread. */
     bool IsReadyForDraw();
 
