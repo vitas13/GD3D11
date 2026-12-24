@@ -32,6 +32,7 @@
 #include "GInventory.h"
 #include "LifetimeDebug.h"
 #include "EngineLifetime.h"
+#include "EngineShortcuts.h"
 
 #define DIRECTINPUT_VERSION 0x0700
 #include <bit>
@@ -1015,6 +1016,7 @@ void GothicAPI::OnWorldUpdate() {
     ++FrameNumber;
     LoadProfiler::OnFrame();
     AutomationInput::Tick();
+    EngineShortcuts::Tick();
     TextureZstdLoader::Tick();
 #if BUILD_SPACER
     zCBspBase* rootBsp = oCGame::GetGame()->_zCSession_world->GetBspTree()->GetRootNode();
