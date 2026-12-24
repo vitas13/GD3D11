@@ -9,6 +9,8 @@
 
 #include "Detours/detours.h"
 
+#include <TlHelp32.h>
+
 namespace Strefy {
     std::atomic<bool> On{ false };
     constinit thread_local Thread* Tls = nullptr;
@@ -23,7 +25,7 @@ namespace Strefy {
         unsigned long long g_CalibrationTicks = 0;
         long long g_CalibrationQpc = 0;
 
-        enum class Label { None, This, ThisNpc, ArgText };
+        enum class Label { None, This, ThisNpc, ArgText, Script };
 
         struct Probe {
             unsigned Address;
@@ -46,7 +48,29 @@ namespace Strefy {
             char Text[48];
         };
 
+        struct Sample {
+            unsigned long long At;
+            unsigned Instruction;
+            unsigned Words[1024];
+            unsigned Count;
+        };
+
+        struct Module {
+            unsigned Begin;
+            unsigned End;
+            char Name[32];
+        };
+
         constexpr double kReportedMs = 0.25;
+        constexpr unsigned kMaxSamples = 400;
+        Sample g_Samples[kMaxSamples];
+        std::atomic<unsigned> g_SampleCount{ 0 };
+        std::atomic<unsigned long long> g_FrameStart{ 0 };
+        std::atomic<double> g_SampleAfterMs{ 0.0 };
+        std::atomic<bool> g_Sampling{ false };
+        HANDLE g_MainHandle = nullptr;
+        unsigned g_MainStackTop = 0;
+        std::vector<Module> g_Modules;
         double g_SlowMs = 0.0;
         std::string g_SlowPath;
         std::vector<Event> g_Events;
@@ -73,7 +97,7 @@ namespace Strefy {
             { 0x73E480, "S oCNpc::ProcessNpc" },
             { 0x76D1A0, "S oCNpc_States::DoAIState" },
             { 0x7929D0, "S zCParser::CallFunc(int)" },
-            { 0x7929F0, "S zCParser::CallFunc(name)" },
+            { 0x7929F0, "S zCParser::CallFunc(name)", Label::Script },
             { 0x57CA90, "S zCModel::AdvanceAnis" },
             { 0x742A20, "S oCNpc::DoDoAniEvents" },
             { 0x75DD30, "S oCNpc::PerceptionCheck" },
@@ -186,6 +210,104 @@ namespace Strefy {
             return ticks;
         }
 
+        void ReadModules() {
+            g_Modules.clear();
+            const HANDLE snapshot = CreateToolhelp32Snapshot( TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId() );
+            if ( snapshot == INVALID_HANDLE_VALUE ) return;
+            MODULEENTRY32 entry{};
+            entry.dwSize = sizeof( entry );
+            for ( BOOL more = Module32First( snapshot, &entry ); more; more = Module32Next( snapshot, &entry ) ) {
+                const unsigned begin = reinterpret_cast<unsigned>( entry.modBaseAddr );
+                Module& module = g_Modules.emplace_back( Module{ begin, begin + entry.modBaseSize, {} } );
+                strncpy_s( module.Name, entry.szModule, _TRUNCATE );
+            }
+            CloseHandle( snapshot );
+            std::sort( g_Modules.begin(), g_Modules.end(), []( const Module& a, const Module& b ) { return a.Begin < b.Begin; } );
+        }
+
+        const Module* ModuleOf( unsigned address ) {
+            const auto next = std::upper_bound( g_Modules.begin(), g_Modules.end(), address,
+                []( unsigned value, const Module& module ) { return value < module.Begin; } );
+            if ( next == g_Modules.begin() ) return nullptr;
+            const Module& module = *std::prev( next );
+            return address < module.End ? &module : nullptr;
+        }
+
+        bool FollowsCall( unsigned address ) {
+            const auto* code = reinterpret_cast<const unsigned char*>( address );
+            if ( IsBadReadPtr( code - 7, 7 ) ) return false;
+            if ( code[-5] == 0xE8 ) return true;
+            for ( int length : { 2, 3, 4, 6, 7 } )
+                if ( code[-length] == 0xFF && ( code[1 - length] & 0x38 ) == 0x10 ) return true;
+            return false;
+        }
+
+        std::string Where( unsigned address ) {
+            const Module* module = ModuleOf( address );
+            return module ? std::format( "{}+{:x}", module->Name, address - module->Begin ) : std::format( "?{:x}", address );
+        }
+
+        void ReportSamples( FILE* file, unsigned long long frameStart, double perMs ) {
+            const unsigned count = std::min( g_SampleCount.load(), kMaxSamples );
+            for ( unsigned i = 0; i < count; ++i ) {
+                const Sample& sample = g_Samples[i];
+                std::string line = std::format( "P\t{:.1f}\t{}", ( sample.At - frameStart ) / perMs, Where( sample.Instruction ) );
+                int shown = 0;
+                for ( unsigned word = 0; word < sample.Count && shown < 40; ++word ) {
+                    if ( !ModuleOf( sample.Words[word] ) || !FollowsCall( sample.Words[word] ) ) continue;
+                    line += "\t" + Where( sample.Words[word] );
+                    ++shown;
+                }
+                fprintf( file, "%s\n", line.c_str() );
+            }
+        }
+
+        void TakeSample() {
+            const unsigned index = g_SampleCount.load();
+            if ( index >= kMaxSamples ) return;
+            Sample& sample = g_Samples[index];
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_CONTROL;
+            if ( SuspendThread( g_MainHandle ) == static_cast<DWORD>( -1 ) ) return;
+            const bool known = GetThreadContext( g_MainHandle, &context ) != 0;
+            sample.Count = 0;
+            if ( known && context.Esp < g_MainStackTop ) {
+                sample.Count = std::min<unsigned>( ( g_MainStackTop - context.Esp ) / 4, std::size( sample.Words ) );
+                memcpy( sample.Words, reinterpret_cast<const void*>( context.Esp ), sample.Count * 4 );
+            }
+            ResumeThread( g_MainHandle );
+            if ( !known ) return;
+            sample.At = __rdtsc();
+            sample.Instruction = context.Eip;
+            g_SampleCount.store( index + 1 );
+        }
+
+        DWORD WINAPI WatchFrames( void* ) {
+            for ( ;; ) {
+                const double after = g_SampleAfterMs.load();
+                if ( after <= 0.0 || !On.load() ) {
+                    Sleep( 20 );
+                    continue;
+                }
+                Sleep( 1 );
+                const unsigned long long start = g_FrameStart.load();
+                if ( !start || ( __rdtsc() - start ) / 1000000.0 < after ) continue;
+                g_Sampling.store( true );
+                if ( g_FrameStart.load() == start ) TakeSample();
+                g_Sampling.store( false );
+            }
+        }
+
+        void StartWatching( double afterMs ) {
+            if ( !g_MainHandle ) {
+                DuplicateHandle( GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_MainHandle, 0, FALSE, DUPLICATE_SAME_ACCESS );
+                g_MainStackTop = reinterpret_cast<unsigned>( reinterpret_cast<NT_TIB*>( NtCurrentTeb() )->StackBase );
+                CloseHandle( CreateThread( nullptr, 1 << 20, WatchFrames, nullptr, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr ) );
+            }
+            ReadModules();
+            g_SampleAfterMs.store( afterMs );
+        }
+
         void ReportSlowFrame( double ms, double perMs, std::string& report ) {
             const unsigned char* player = *reinterpret_cast<const unsigned char* const*>( 0xAB2684 );
             const auto coordinate = [player]( int offset ) { return player ? *reinterpret_cast<const float*>( player + offset ) : 0.0f; };
@@ -194,6 +316,7 @@ namespace Strefy {
             fprintf( file, "F\t%.2f\t%u\t%.0f\t%.0f\t%.0f\n%s", ms, g_Frames, coordinate( 0x48 ), coordinate( 0x58 ), coordinate( 0x68 ), report.c_str() );
             for ( const Event& event : g_Events )
                 if ( event.Ticks / perMs >= kReportedMs ) fprintf( file, "E\t%.2f\t%s\t%s\n", event.Ticks / perMs, event.Name, event.Text );
+            ReportSamples( file, g_LastFrame, perMs );
             fclose( file );
         }
 
@@ -211,6 +334,7 @@ namespace Strefy {
             }
             if ( slow ) ReportSlowFrame( ms, perMs, report );
             g_Events.clear();
+            g_SampleCount.store( 0 );
         }
 
         std::string Dump( const std::string& path, double threshold ) {
@@ -242,6 +366,12 @@ namespace Strefy {
             case Label::This: return self ? TextOf( self + 0x10 ) : nullptr;
             case Label::ThisNpc: return self ? TextOf( self + 0x124 ) : nullptr;
             case Label::ArgText: return TextOf( returnSlot[1] );
+            case Label::Script: {
+                auto* parser = static_cast<unsigned char*>( returnSlot[1] );
+                if ( !parser ) return nullptr;
+                using GetSymbol = void* ( __thiscall* )( void*, int );
+                return TextOf( reinterpret_cast<GetSymbol>( 0x7A3EE0 )( parser + 0x10, reinterpret_cast<int>( returnSlot[2] ) ) );
+            }
             default: return nullptr;
             }
         }
@@ -357,13 +487,16 @@ namespace Strefy {
 
     void Frame() {
         g_MainThread = GetCurrentThreadId();
+        g_FrameStart.store( 0 );
+        while ( g_Sampling.load() ) YieldProcessor();
         const unsigned long long now = __rdtsc();
         if ( On.load( std::memory_order_relaxed ) && g_LastFrame ) {
             g_FrameTicks += now - g_LastFrame;
             ++g_Frames;
             if ( g_SlowMs > 0.0 ) SettleFrame( now - g_LastFrame );
         }
-        g_LastFrame = now;
+        g_LastFrame = g_SlowMs > 0.0 ? __rdtsc() : now;
+        g_FrameStart.store( g_LastFrame );
     }
 
     std::string Command( const std::string& arg, const std::string& dir ) {
@@ -388,6 +521,7 @@ namespace Strefy {
             g_SlowMs = arg.size() > 6 ? atof( arg.c_str() + 6 ) : 0.0;
             g_SlowPath = dir + "strefy_wolne.txt";
             g_Events.reserve( 4096 );
+            StartWatching( g_SlowMs > 0.0 ? 17.0 : 0.0 );
             return std::format( "OK slow frames from {:.1f} ms", g_SlowMs );
         }
         if ( arg.starts_with( "dump" ) ) {
