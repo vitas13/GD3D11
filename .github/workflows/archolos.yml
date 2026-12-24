@@ -1,0 +1,63 @@
+name: archolos
+
+on:
+  push:
+    branches:
+      - 'archolos/**'
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+
+jobs:
+  engine:
+    runs-on: windows-2025-vs2026
+    env:
+      GIT_CONFIG_PARAMETERS: "'core.autocrlf=false'"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: microsoft/setup-msbuild@v3
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: 0e54c56a29db185d784a3afeb864b8ca822c1866
+          runVcpkgInstall: false
+      - shell: pwsh
+        run: |
+          "VCPKG_BINARY_SOURCES=clear;files,$env:GITHUB_WORKSPACE\vcpkg_binary_cache,readwrite" >> $env:GITHUB_ENV
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg_binary_cache
+            ${{ github.workspace }}/vcpkg/downloads
+          key: archolos-vcpkg-x86-windows-static-md-${{ hashFiles('vcpkg.json') }}
+      - shell: pwsh
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install --x-wait-for-lock --triplet x86-windows-static-md `
+            --vcpkg-root "$env:VCPKG_ROOT" "--x-manifest-root=$env:GITHUB_WORKSPACE" `
+            "--x-install-root=$env:GITHUB_WORKSPACE\vcpkg_installed"
+      - name: build
+        shell: pwsh
+        run: |
+          $short = $env:GITHUB_SHA.Substring(0, 9)
+          $date = Get-Date -Format "yyyy-MM-dd"
+          $env:CL = (-join("/DVERSION_NUMBER#",'\"',"git-$short",'\"', " /DBUILD_DATE#",'\"',$date,'\"'))
+          $out = "$env:GITHUB_WORKSPACE\outputs\"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $env:LINK = "/MAP:$($out)g2a.map"
+          msbuild D3D11Engine/D3D11Engine.vcxproj /p:Configuration=Release /p:Platform=Win32 /p:TargetName=g2a "/p:OutDir=$out" /p:GD3D11_DISABLE_ANALYZE=true /verbosity:minimal
+      - uses: actions/upload-artifact@v7
+        with:
+          name: g2a
+          path: |
+            outputs/g2a.dll
+            outputs/g2a.pdb
+            outputs/g2a.map
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
+      - if: contains(github.event.head_commit.message, 'vcpkg')
+        uses: actions/upload-artifact@v7
+        with:
+          name: vcpkg-x86
+          path: vcpkg_installed/x86-windows-static-md
+          compression-level: 6
+          retention-days: 30
