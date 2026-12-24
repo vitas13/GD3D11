@@ -1,0 +1,44 @@
+name: archolos-gdx
+
+on:
+  push:
+    branches:
+      - 'archolos/gdx'
+
+jobs:
+  fixes:
+    runs-on: windows-2025-vs2026
+    env:
+      GIT_CONFIG_PARAMETERS: "'core.autocrlf=false'"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: microsoft/setup-msbuild@v3
+      - uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: 0e54c56a29db185d784a3afeb864b8ca822c1866
+          runVcpkgInstall: false
+      - shell: pwsh
+        run: |
+          "VCPKG_BINARY_SOURCES=clear;files,$env:GITHUB_WORKSPACE\vcpkg_binary_cache,readwrite" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Force "$env:GITHUB_WORKSPACE\vcpkg_binary_cache" | Out-Null
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ${{ github.workspace }}/vcpkg_binary_cache
+            ${{ github.workspace }}/vcpkg/downloads
+          key: archolos-vcpkg-x86-windows-static-md-${{ hashFiles('vcpkg.json') }}
+      - shell: pwsh
+        run: |
+          $out = "$env:GITHUB_WORKSPACE\outputs\"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $env:LINK = "/MAP:$($out)GDX_Fixes.map"
+          msbuild GDX_Fixes/GDX_Fixes.vcxproj /p:Configuration=Release /p:Platform=Win32 "/p:OutDir=$out" /p:GD3D11_DISABLE_ANALYZE=true /verbosity:minimal
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GDX_Fixes
+          path: |
+            outputs/GDX_Fixes.dll
+            outputs/GDX_Fixes.pdb
+            outputs/GDX_Fixes.map
+          if-no-files-found: error
+          retention-days: 14
