@@ -16,6 +16,33 @@
 using PointShadowCasters::CasterPass;
 using PointShadowCasters::CubeRenderScope;
 
+namespace {
+    std::vector<TiledCubeLightState*>& g_SlotHolders = *new std::vector<TiledCubeLightState*>;
+
+    void CheckSlotHolders( const PointLightSlotSelector& slots ) {
+        size_t wrong = 0;
+        const VobLightInfo* first = nullptr;
+        for ( const auto& [vob, light] : Engine::GAPI->GetVobLightMap() ) {
+            if ( !light || !light->LightShadowBuffers ) continue;
+            const auto* pl = static_cast<const D3D11PointLight*>( light->LightShadowBuffers.get() );
+            const uint64_t key = reinterpret_cast<uint64_t>( light->Vob );
+            const int staticSlot = slots.FindStaticSlotOf( key );
+            const int dynSlot = staticSlot < 0 ? -1 : slots.FindDynSlotOf( key );
+            if ( pl->GetStaticSlot() == staticSlot && pl->GetDynSlot() == dynSlot ) continue;
+            if ( !wrong++ ) first = light;
+        }
+        static uint64_t s_nextReport = 0;
+        const uint64_t now = GetTickCount64();
+        if ( !wrong || now < s_nextReport ) return;
+        s_nextReport = now + 1000;
+        const auto* pl = static_cast<const D3D11PointLight*>( first->LightShadowBuffers.get() );
+        const uint64_t key = reinterpret_cast<uint64_t>( first->Vob );
+        Logging::Wrn( "Slot holder check: {} lights disagree with the slot table, {} holders; first light {} holds {} and {}, the table says {} and {}",
+            wrong, g_SlotHolders.size(), static_cast<const void*>( first->Vob ), pl->GetStaticSlot(), pl->GetDynSlot(),
+            slots.FindStaticSlotOf( key ), slots.FindDynSlotOf( key ) );
+    }
+}
+
 // ---- TiledCubeLightState --------------------------------------------------------------------------------
 
 TiledCubeLightState::~TiledCubeLightState() {
@@ -35,6 +62,10 @@ void TiledCubeLightState::SetStaticSlot( int slot, RenderToDepthStencilBuffer* t
     m_StaticSlot = slot;
     m_StaticTarget = target;
     m_SlotSel = sel;
+    if ( m_HolderIndex < 0 ) {
+        m_HolderIndex = static_cast<int>( g_SlotHolders.size() );
+        g_SlotHolders.push_back( this );
+    }
 
     m_Light.InitResources();
     m_Light.MarkNotDrawn();
@@ -48,6 +79,13 @@ void TiledCubeLightState::ClearStaticSlot() {
     m_StaticSlot = -1;
     m_StaticTarget = nullptr;
     m_SlotSel = nullptr;
+    if ( m_HolderIndex >= 0 ) {
+        TiledCubeLightState* last = g_SlotHolders.back();
+        g_SlotHolders[m_HolderIndex] = last;
+        last->m_HolderIndex = m_HolderIndex;
+        g_SlotHolders.pop_back();
+        m_HolderIndex = -1;
+    }
 }
 
 void TiledCubeLightState::SetDynSlot( int slot, RenderToDepthStencilBuffer* target ) {
@@ -166,24 +204,18 @@ void TiledCubeArrayTechnique::OnLightVobRemoved( const zCVob* lightVob ) {
 }
 
 void TiledCubeArrayTechnique::ReconcileSlots() {
-    // The WHOLE light map, not just this frame's candidates: a light whose slot was handed to somebody else
-    // must let go of its end of it, and it can be anywhere at all when that happens.
-    for ( auto& it : Engine::GAPI->GetVobLightMap() ) {
-        VobLightInfo* light = it.second;
-        if ( !light || !light->Vob ) continue;
-        D3D11PointLight* pl = light->LightShadowBuffers
-            ? dynamic_cast<D3D11PointLight*>( light->LightShadowBuffers.get() ) : nullptr;
-        if ( !pl ) continue;
+    ZoneScopedN( "ReconcileSlots" );
+    const auto reconcile = [this]( VobLightInfo* light, D3D11PointLight* pl ) {
         pl->EnsureState();
         TiledCubeLightState* state = pl->AsTiled();
-        if ( !state ) continue;
+        if ( !state ) return;
 
         const uint64_t key = reinterpret_cast<uint64_t>( light->Vob );
         const int staticSlot = m_Slots.FindStaticSlotOf( key );
         if ( staticSlot < 0 ) {
             state->ClearDynSlot();
             state->ClearStaticSlot();
-            continue;
+            return;
         }
 
         if ( state->GetStaticSlot() != staticSlot ) {
@@ -196,7 +228,7 @@ void TiledCubeArrayTechnique::ReconcileSlots() {
                 m_Slots.ReleaseFor( key );
                 state->ClearDynSlot();
                 state->ClearStaticSlot();
-                continue;
+                return;
             }
             state->ClearStaticSlot();
             state->SetStaticSlot( staticSlot, target, &m_Slots );
@@ -218,6 +250,32 @@ void TiledCubeArrayTechnique::ReconcileSlots() {
                 state->ClearDynSlot();
             }
         }
+    };
+
+    if ( Proby::V[8] ) {
+        for ( size_t i = g_SlotHolders.size(); i-- > 0; ) {
+            TiledCubeLightState* state = g_SlotHolders[i];
+            VobLightInfo* light = state->GetLight().GetLightInfo();
+            if ( light->Retired ) state->ReleaseResources();
+            else reconcile( light, &state->GetLight() );
+        }
+        for ( const PointLightSlotSelector::Assignment& a : m_Slots.GetAssignments() ) {
+            if ( !a.light || !a.light->LightShadowBuffers ) continue;
+            auto* pl = static_cast<D3D11PointLight*>( a.light->LightShadowBuffers.get() );
+            if ( pl->GetStaticSlot() < 0 ) reconcile( a.light, pl );
+        }
+        if ( Proby::V[9] == 2 ) CheckSlotHolders( m_Slots );
+        return;
+    }
+
+    // The WHOLE light map, not just this frame's candidates: a light whose slot was handed to somebody else
+    // must let go of its end of it, and it can be anywhere at all when that happens.
+    for ( auto& it : Engine::GAPI->GetVobLightMap() ) {
+        VobLightInfo* light = it.second;
+        if ( !light || !light->Vob ) continue;
+        D3D11PointLight* pl = light->LightShadowBuffers
+            ? dynamic_cast<D3D11PointLight*>( light->LightShadowBuffers.get() ) : nullptr;
+        if ( pl ) reconcile( light, pl );
     }
 }
 
@@ -254,7 +312,7 @@ XRESULT TiledCubeArrayTechnique::DrawShadows( std::vector<VobLightInfo*>& lights
         }
         // The quantized, grow-only cube range the selector decided this bake with, folded in before the
         // render so the projection and the shader's depth compare use the same far plane.
-        if ( auto* pl = dynamic_cast<D3D11PointLight*>( light->LightShadowBuffers.get() ) )
+        if ( auto* pl = static_cast<D3D11PointLight*>( light->LightShadowBuffers.get() ) )
             pl->SetShadowRange( a.range );
     }
     ReconcileSlots();
