@@ -112,23 +112,18 @@ namespace {
     using MeshTraceRayFn = int( __fastcall* )( const Mesh*, void*, const float*, const float*, int, RayReport* );
     MeshTraceRayFn s_meshTraceRay = reinterpret_cast<MeshTraceRayFn>( 0x005C81A0 );
 
-    __m128 LoadVector( const float* v ) {
-        return _mm_movelh_ps( _mm_castpd_ps( _mm_load_sd( reinterpret_cast<const double*>( v ) ) ), _mm_load_ss( v + 2 ) );
-    }
-
-    __m128d Widen( float v ) {
-        return _mm_cvtps_pd( _mm_set1_ps( v ) );
-    }
-
     struct MeshRay {
-        MeshRay( const float* origin, const float* direction )
-            : OriginX( Widen( origin[0] ) ), OriginY( Widen( origin[1] ) ), OriginZ( Widen( origin[2] ) )
-            , DirectionX( Widen( direction[0] ) ), DirectionY( Widen( direction[1] ) ), DirectionZ( Widen( direction[2] ) )
-            , Origin( LoadVector( origin ) ), Direction( LoadVector( direction ) ) {}
+        MeshRay( const float* origin, const float* direction ) {
+            for ( int i = 0; i < 3; ++i ) {
+                Origin[i] = _mm_set1_ps( origin[i] );
+                Direction[i] = _mm_set1_ps( direction[i] );
+                WideOrigin[i] = _mm_cvtps_pd( Origin[i] );
+                WideDirection[i] = _mm_cvtps_pd( Direction[i] );
+            }
+        }
 
-        __m128d OriginX, OriginY, OriginZ;
-        __m128d DirectionX, DirectionY, DirectionZ;
-        __m128 Origin, Direction;
+        __m128d WideOrigin[3], WideDirection[3];
+        __m128 Origin[3], Direction[3];
     };
 
     bool IsTraced( const MeshPart& part, int flags ) {
@@ -152,28 +147,26 @@ namespace {
         const __m128d x = _mm_cvtps_pd( _mm_movehl_ps( low, low ) );
         const __m128d y = _mm_cvtps_pd( high );
         const __m128d z = _mm_cvtps_pd( _mm_movehl_ps( high, high ) );
-        slopes = _mm_cvtpd_ps( _mm_add_pd( _mm_add_pd( _mm_mul_pd( z, ray.DirectionZ ), _mm_mul_pd( y, ray.DirectionY ) ), _mm_mul_pd( x, ray.DirectionX ) ) );
-        heights = _mm_cvtpd_ps( _mm_sub_pd( distance, _mm_add_pd( _mm_add_pd( _mm_mul_pd( y, ray.OriginY ), _mm_mul_pd( z, ray.OriginZ ) ), _mm_mul_pd( x, ray.OriginX ) ) ) );
+        slopes = _mm_cvtpd_ps( _mm_add_pd( _mm_add_pd( _mm_mul_pd( z, ray.WideDirection[2] ), _mm_mul_pd( y, ray.WideDirection[1] ) ), _mm_mul_pd( x, ray.WideDirection[0] ) ) );
+        heights = _mm_cvtpd_ps( _mm_sub_pd( distance, _mm_add_pd( _mm_add_pd( _mm_mul_pd( y, ray.WideOrigin[1] ), _mm_mul_pd( z, ray.WideOrigin[2] ) ), _mm_mul_pd( x, ray.WideOrigin[0] ) ) ) );
+    }
+
+    __forceinline __m128 HitAlphas( __m128 slopes, __m128 heights ) {
+        return _mm_cvtpd_ps( _mm_mul_pd( _mm_div_pd( _mm_set1_pd( 1.0 ), _mm_cvtps_pd( slopes ) ), _mm_cvtps_pd( heights ) ) );
+    }
+
+    __forceinline const int* KeptAxes( const float* normal ) {
+        static constexpr int kKeptAxes[4][2] = { { 1, 2 }, { 2, 0 }, { 0, 1 }, { 0, 1 } };
+        const auto* bits = reinterpret_cast<const unsigned int*>( normal );
+        const unsigned int x = bits[0] & 0x7FFFFFFF, y = bits[1] & 0x7FFFFFFF, z = bits[2] & 0x7FFFFFFF;
+        return kKeptAxes[static_cast<int>( x < y ) | static_cast<int>( std::max( x, y ) < z ) << 1];
     }
 
     __forceinline __m128 TwoAxes( const float* v, const int* axes ) {
         return _mm_unpacklo_ps( _mm_load_ss( v + axes[0] ), _mm_load_ss( v + axes[1] ) );
     }
 
-    __forceinline unsigned int Magnitude( float v ) {
-        return std::bit_cast<unsigned int>( v ) & 0x7FFFFFFF;
-    }
-
-    __forceinline bool IsInside( const Mesh& mesh, const MeshPart& part, const MeshTriangle& triangle, const float* normal, const float* point ) {
-        static constexpr int kKeptAxes[3][2] = { { 1, 2 }, { 2, 0 }, { 0, 1 } };
-        const unsigned int x = Magnitude( normal[0] ), y = Magnitude( normal[1] ), z = Magnitude( normal[2] );
-        const int* axes = kKeptAxes[( x < y ? y : x ) < z ? 2 : ( x < y ? 1 : 0 )];
-
-        const __m128 a = TwoAxes( mesh.Positions[part.Wedges[triangle.Wedges[0]].Position], axes );
-        const __m128 b = TwoAxes( mesh.Positions[part.Wedges[triangle.Wedges[1]].Position], axes );
-        const __m128 c = TwoAxes( mesh.Positions[part.Wedges[triangle.Wedges[2]].Position], axes );
-        const __m128 p = TwoAxes( point, axes );
-
+    __forceinline bool IsInside( __m128 a, __m128 b, __m128 c, __m128 p ) {
         const __m128d corner = _mm_cvtps_pd( c );
         const __m128d toA = _mm_sub_pd( _mm_cvtps_pd( a ), corner );
         const __m128d toB = _mm_cvtps_pd( _mm_sub_ps( b, c ) );
@@ -185,58 +178,63 @@ namespace {
         const __m128d crossPA = _mm_mul_pd( _mm_shuffle_pd( toP, toP, 1 ), toA );
         const __m128d area = _mm_sub_sd( crossAB, _mm_unpackhi_pd( crossAB, crossAB ) );
         const __m128d weights = _mm_sub_pd( _mm_unpacklo_pd( crossPB, crossPA ), _mm_unpackhi_pd( crossPB, crossPA ) );
-
-        const int areaSign = _mm_movemask_pd( area ) & 1;
-        if ( _mm_movemask_pd( weights ) != areaSign * 3 ) return false;
-        if ( _mm_movemask_pd( _mm_cmpeq_sd( area, _mm_setzero_pd() ) ) & 1 ) return false;
+        if ( _mm_movemask_pd( _mm_xor_pd( weights, _mm_unpacklo_pd( area, area ) ) ) ) return false;
 
         const __m128d inverse = _mm_div_sd( _mm_set_sd( 1.0 ), area );
         const __m128d scaled = _mm_cvtps_pd( _mm_cvtpd_ps( _mm_mul_pd( weights, _mm_unpacklo_pd( inverse, inverse ) ) ) );
-        const __m128d sum = _mm_add_sd( _mm_unpackhi_pd( scaled, scaled ), scaled );
-        return ( _mm_movemask_pd( _mm_cmplt_sd( sum, _mm_set_sd( 1.0 ) ) ) & 1 ) != 0;
+        return _mm_cvtsd_f64( _mm_add_sd( _mm_unpackhi_pd( scaled, scaled ), scaled ) ) < 1.0;
     }
 
     void TracePart( const Mesh& mesh, const MeshPart& part, const MeshRay& ray, bool firstHit, float& nearest, const MeshPlane*& hitPlane, RayReport& report ) {
         const int count = part.NumTriangles;
+        const MeshPlane* const planes = part.Planes;
+        const MeshWedge* const wedges = part.Wedges;
+        const auto positions = mesh.Positions;
         for ( int first = 0; first < count; first += 4 ) {
             const int left = count - first;
             const unsigned short* index = part.TrianglePlanes + first;
-            const MeshPlane* planes[4] = {
-                part.Planes + index[0],
-                part.Planes + index[left > 1 ? 1 : 0],
-                part.Planes + index[left > 2 ? 2 : 0],
-                part.Planes + index[left > 3 ? 3 : 0]
-            };
+            unsigned short lastIndices[4];
+            if ( left < 4 ) {
+                for ( int i = 0; i < 4; ++i ) lastIndices[i] = index[std::min( i, left - 1 )];
+                index = lastIndices;
+            }
 
             __m128 slopesLow, slopesHigh, heightsLow, heightsHigh;
-            MeasurePlanes( *planes[0], *planes[1], ray, slopesLow, heightsLow );
-            MeasurePlanes( *planes[2], *planes[3], ray, slopesHigh, heightsHigh );
+            MeasurePlanes( planes[index[0]], planes[index[1]], ray, slopesLow, heightsLow );
+            MeasurePlanes( planes[index[2]], planes[index[3]], ray, slopesHigh, heightsHigh );
             const __m128 slopes = _mm_movelh_ps( slopesLow, slopesHigh );
             const __m128 heights = _mm_movelh_ps( heightsLow, heightsHigh );
-
-            const __m128 crossed = _mm_and_ps( _mm_and_ps( slopes, heights ), _mm_cmpnlt_ps( heights, slopes ) );
-            unsigned long candidates = static_cast<unsigned long>( _mm_movemask_ps( crossed ) );
+            unsigned long candidates = _mm_movemask_ps( _mm_and_ps( _mm_and_ps( slopes, heights ), _mm_cmpnlt_ps( heights, slopes ) ) );
             if ( left < 4 ) candidates &= ( 1u << left ) - 1u;
             if ( !candidates ) continue;
 
-            alignas( 16 ) float slope[4], height[4], point[4];
-            _mm_store_ps( slope, slopes );
-            _mm_store_ps( height, heights );
-            for ( ; candidates; candidates &= candidates - 1 ) {
+            const __m128 alphas = _mm_movelh_ps( HitAlphas( slopesLow, heightsLow ), HitAlphas( slopesHigh, heightsHigh ) );
+            if ( !firstHit ) candidates &= _mm_movemask_ps( _mm_cmplt_ps( alphas, _mm_set1_ps( nearest ) ) );
+            alignas( 16 ) float points[3][4];
+            for ( int i = 0; i < 3; ++i ) _mm_store_ps( points[i], _mm_add_ps( _mm_mul_ps( alphas, ray.Direction[i] ), ray.Origin[i] ) );
+
+            while ( candidates ) {
                 unsigned long lane;
                 _BitScanForward( &lane, candidates );
-                const __m128d inverse = _mm_div_sd( _mm_set_sd( 1.0 ), _mm_cvtss_sd( _mm_setzero_pd(), _mm_load_ss( slope + lane ) ) );
-                const __m128 alpha = _mm_cvtsd_ss( _mm_setzero_ps(), _mm_mul_sd( inverse, _mm_cvtss_sd( _mm_setzero_pd(), _mm_load_ss( height + lane ) ) ) );
-                if ( !firstHit && !( _mm_cvtss_f32( alpha ) < nearest ) ) continue;
+                candidates &= candidates - 1;
 
-                _mm_store_ps( point, _mm_add_ps( _mm_mul_ps( _mm_shuffle_ps( alpha, alpha, 0 ), ray.Direction ), ray.Origin ) );
-                if ( !IsInside( mesh, part, part.Triangles[first + lane], planes[lane]->Normal, point ) ) continue;
+                const MeshPlane& plane = planes[index[lane]];
+                const int* axes = KeptAxes( plane.Normal );
+                const MeshTriangle& triangle = part.Triangles[first + lane];
+                const __m128 a = TwoAxes( positions[wedges[triangle.Wedges[0]].Position], axes );
+                const __m128 b = TwoAxes( positions[wedges[triangle.Wedges[1]].Position], axes );
+                const __m128 c = TwoAxes( positions[wedges[triangle.Wedges[2]].Position], axes );
+                const __m128 p = _mm_unpacklo_ps( _mm_load_ss( points[axes[0]] + lane ), _mm_load_ss( points[axes[1]] + lane ) );
+                if ( !IsInside( a, b, c, p ) ) continue;
 
-                hitPlane = planes[lane];
-                memcpy( report.Intersection, point, sizeof( report.Intersection ) );
+                hitPlane = &plane;
+                for ( int i = 0; i < 3; ++i ) report.Intersection[i] = points[i][lane];
                 report.Hit = 1;
                 if ( firstHit ) return;
-                nearest = _mm_cvtss_f32( alpha );
+                alignas( 16 ) float alpha[4];
+                _mm_store_ps( alpha, alphas );
+                nearest = alpha[lane];
+                candidates &= _mm_movemask_ps( _mm_cmplt_ps( alphas, _mm_set1_ps( nearest ) ) );
             }
         }
     }
