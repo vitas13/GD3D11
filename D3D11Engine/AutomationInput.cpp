@@ -955,6 +955,8 @@ namespace AutomationInput {
             g_InSaveLoad = false;
             Logging::Inf( "Automation: savegame slot {} loaded (loadsave)", slot );
         }
+        if ( !force && ( g_PendingSaveLoad >= 0 || g_PendingSaveWrite >= 0 || ( g_PendingQuickSave >= 0 && g_QuickSaveBetweenFrames ) ) )
+            PostMessageA( Engine::GAPI->GetOutputWindow(), WM_AUTOMATION, 0, 0 );
         if ( force && g_QuickSaveBetweenFrames && g_WorldRenderDepth == 0 ) RunQuickSave();
         // A queued "savegame": same safe point. Times the write (with -GLOADPROFILE also its call stacks).
         if ( force && g_PendingSaveWrite >= 0 && !g_InSaveLoad && g_WorldRenderDepth == 0
