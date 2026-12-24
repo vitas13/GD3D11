@@ -395,6 +395,10 @@ namespace {
         constexpr size_t kRelocated[] = { 0xE857, 0xE8A7, 0xE8BD, 0xE8D4, 0xE8E4, 0xE906 };
         constexpr size_t kSkipRemoval = 0xE860;
         constexpr size_t kOriginalAddress = 0xE884;
+        constexpr size_t kHookRecord = 0x19C10;
+        constexpr size_t kRecordAddress = 0x04;
+        constexpr size_t kRecordOriginal = 0x10;
+        constexpr BYTE kStartOfSetPreview[] = { 0x8B, 0x44, 0x24, 0x04, 0x89 };
 
         using Handler = std::array<BYTE, kHandlerSize>;
 
@@ -415,6 +419,13 @@ namespace {
             return hash == kHandlerHash;
         }
 
+        bool HoldsUntouchedFunction( const BYTE* library ) {
+            const void* record = At<const void*>( library, kHookRecord );
+            if ( !record || At<DWORD>( record, kRecordAddress ) != kSetPreview ) return false;
+            const void* original = At<const void*>( record, kRecordOriginal );
+            return original && memcmp( original, kStartOfSetPreview, sizeof( kStartOfSetPreview ) ) == 0;
+        }
+
         bool Put( BYTE* library, const Handler& handler ) {
             PatchGuard::Write( reinterpret_cast<uintptr_t>( library + kHandler ), handler.data(), kHandlerSize, "KmLib status bar hook" );
             return memcmp( library + kHandler, handler.data(), kHandlerSize ) == 0;
@@ -426,7 +437,7 @@ namespace {
             const BYTE* target = entry + 5 + At<int>( entry, 1 );
             BYTE* library = StatusHook::ModuleOf( target );
             if ( !library ) return;
-            if ( target != library + kHandler || !IsKnownHandler( library )
+            if ( target != library + kHandler || !IsKnownHandler( library ) || !HoldsUntouchedFunction( library )
                 || memcmp( entry + 5, kRestOfSetPreview, sizeof( kRestOfSetPreview ) ) != 0 ) {
                 s_Unknown = true;
                 Logging::Wrn( "Status bars: their hook is not the known KmLib.dll build, left as it is" );
@@ -462,6 +473,8 @@ namespace {
     namespace SpawnSpread {
         constexpr DWORD kEnableCall = 0x0077885D;
         constexpr BYTE kEnableCallCode[] = { 0xFF, 0x90, 0xCC, 0x00, 0x00, 0x00, 0xEB, 0x0B };
+        constexpr DWORD kFullPassCall = 0x00777BA7;
+        constexpr BYTE kFullPassCallCode[] = { 0xE8, 0x04, 0x05, 0x00, 0x00 };
         constexpr DWORD kPassJump = 0x00777C5C;
         constexpr BYTE kPassJumpCode[] = { 0xE9, 0x4F, 0x04, 0x00, 0x00 };
         constexpr DWORD kListedReady = 0x00778766;
@@ -469,12 +482,13 @@ namespace {
         constexpr DWORD kListedNext = 0x007787A4;
         constexpr DWORD kCheckInsertNpc = 0x007780B0;
         constexpr DWORD kPassInterval = 0x008BACCC;
+        constexpr DWORD kGame = 0x00AB0884;
+        constexpr size_t kGameEntersWorld = 0x144;
 
         constexpr size_t kVtblEnable = 0xCC;
-        constexpr size_t kManagerNodes = 0x00;
-        constexpr size_t kManagerNodeCount = 0x08;
+        constexpr size_t kManagerHero = 0x10;
         constexpr size_t kManagerTime = 0x1C;
-        constexpr size_t kNodeDelay = 0x10;
+        constexpr float kTeleport = 3000.0f;
 
         using CheckInsertNpcFn = void( __fastcall* )( void* );
         using EnableFn = void( __thiscall* )( void*, const XMFLOAT3* );
@@ -483,12 +497,32 @@ namespace {
         bool s_InPass = false;
         bool s_InsertedOne = false;
         bool s_SomeWait = false;
+        bool s_KnowsPlace = false;
+        XMFLOAT3 s_Place{};
+        float s_Interval = 0.0f;
         DWORD s_AfterListedReady = kListedReady + sizeof( kListedReadyCode );
         DWORD s_ListedNext = kListedNext;
+
+        class PassInterval {
+        public:
+            explicit PassInterval( float value ) : m_Before( std::exchange( Value(), value ) ) {}
+            ~PassInterval() { Value() = m_Before; }
+            PassInterval( const PassInterval& ) = delete;
+            PassInterval& operator=( const PassInterval& ) = delete;
+            static float& Value() { return *reinterpret_cast<float*>( kPassInterval ); }
+
+        private:
+            float m_Before;
+        };
 
         void Forget() {
             s_Tried.clear();
             s_SomeWait = false;
+        }
+
+        void ForgetWorld() {
+            Forget();
+            s_KnowsPlace = false;
         }
 
         void __fastcall InsertNpc( void* npc, void*, const XMFLOAT3* position ) {
@@ -527,32 +561,50 @@ namespace {
             }
         }
 
-        void KeepRespawnDelays( const void* manager, float interval ) {
-            void* const* nodes = At<void* const*>( manager, kManagerNodes );
-            for ( int i = 0; i < At<int>( manager, kManagerNodeCount ); ++i )
-                if ( nodes[i] && At<float>( nodes[i], kNodeDelay ) > 0.0f ) At<float>( nodes[i], kNodeDelay ) += interval;
+        void __fastcall RunFullPass( void* manager ) {
+            Forget();
+            const bool inPass = std::exchange( s_InPass, false );
+            {
+                const PassInterval interval( s_Interval > 0.0f ? s_Interval : PassInterval::Value() );
+                reinterpret_cast<CheckInsertNpcFn>( kCheckInsertNpc )( manager );
+            }
+            s_InPass = inPass;
+        }
+
+        bool IsEnteringWorld() {
+            const void* game = *reinterpret_cast<const void* const*>( kGame );
+            return game && At<int>( game, kGameEntersWorld ) != 0;
+        }
+
+        bool HasJumped( const XMFLOAT3& place ) {
+            const float x = place.x - s_Place.x, y = place.y - s_Place.y, z = place.z - s_Place.z;
+            const bool jumped = !s_KnowsPlace || x * x + y * y + z * z > kTeleport * kTeleport;
+            s_Place = place;
+            s_KnowsPlace = true;
+            return jumped;
         }
 
         void __fastcall RunPass( void* manager ) {
-            const CheckInsertNpcFn checkInsertNpc = reinterpret_cast<CheckInsertNpcFn>( kCheckInsertNpc );
-            if ( !Proby::V[24] ) {
-                Forget();
-                return checkInsertNpc( manager );
-            }
+            const bool jumped = HasJumped( At<XMFLOAT3>( manager, kManagerHero ) );
+            if ( !Proby::V[24] || jumped || IsEnteringWorld() ) return RunFullPass( manager );
             ZoneScopedN( "EngineShortcuts::SpawnPass" );
-            const float interval = *reinterpret_cast<const float*>( kPassInterval );
-            if ( s_SomeWait ) KeepRespawnDelays( manager, interval );
-            else s_Tried.clear();
-            s_SomeWait = false;
+            if ( !s_SomeWait ) s_Tried.clear();
+            const bool repeated = std::exchange( s_SomeWait, false );
+            s_Interval = PassInterval::Value();
             s_InsertedOne = false;
             s_InPass = true;
-            checkInsertNpc( manager );
+            {
+                const PassInterval interval( repeated ? 0.0f : s_Interval );
+                reinterpret_cast<CheckInsertNpcFn>( kCheckInsertNpc )( manager );
+            }
             s_InPass = false;
-            if ( s_SomeWait ) At<float>( manager, kManagerTime ) += interval;
+            const float whole = std::exchange( s_Interval, 0.0f );
+            if ( s_SomeWait ) At<float>( manager, kManagerTime ) += whole;
         }
 
         void Hook() {
             if ( memcmp( reinterpret_cast<const void*>( kEnableCall ), kEnableCallCode, sizeof( kEnableCallCode ) ) != 0
+                || memcmp( reinterpret_cast<const void*>( kFullPassCall ), kFullPassCallCode, sizeof( kFullPassCallCode ) ) != 0
                 || memcmp( reinterpret_cast<const void*>( kPassJump ), kPassJumpCode, sizeof( kPassJumpCode ) ) != 0
                 || memcmp( reinterpret_cast<const void*>( kListedReady ), kListedReadyCode, sizeof( kListedReadyCode ) ) != 0 ) {
                 Logging::Wrn( "Inserting people: the engine's code is already changed, left as it is" );
@@ -561,6 +613,7 @@ namespace {
             BYTE call[6] = { 0xE8, 0, 0, 0, 0, INST_NOP };
             At<DWORD>( call, 1 ) = reinterpret_cast<DWORD>( &InsertNpc ) - kEnableCall - 5;
             PatchGuard::Write( kEnableCall, call, sizeof( call ), "PatchCall" );
+            PatchCall( kFullPassCall, reinterpret_cast<DWORD>( &RunFullPass ) );
             PatchJMP( kPassJump, reinterpret_cast<DWORD>( &RunPass ) );
             PatchJMP( kListedReady, reinterpret_cast<DWORD>( &InsertListed ) );
         }
@@ -589,7 +642,7 @@ void EngineShortcuts::Tick() {
 void EngineShortcuts::ForgetWorld() {
     FarParticles::s_Waiting.clear();
     HeroFloor::s_NewWorld = true;
-    SpawnSpread::Forget();
+    SpawnSpread::ForgetWorld();
     ScriptSteps::ForgetWorld();
 }
 #else
