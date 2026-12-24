@@ -609,6 +609,7 @@ public:
 
     /** Gets a list of visible decals */
     void GetVisibleDecalList( std::vector<zCVob*>& decals );
+    void OnDecalMoved( zCVob* vob );
 
     /** Returns a list of visible particle-effects */
     void GetVisibleParticleEffectsList( std::vector<zCVob*>& pfxList );
@@ -1308,6 +1309,14 @@ private:
     /** List of Vobs having a zCParticleFX-Visual */
     std::vector<TrackedVobRef> ParticleEffectVobs;
     std::vector<TrackedVobRef> DecalVobs;
+    struct {
+        std::vector<uint32_t> Indices;
+        XMFLOAT3 Center = {};
+        float Range = 0.0f;
+        size_t Frame = 0;
+        bool Valid = false;
+    } NearDecals;
+    void RefreshNearDecals();
     /** Drops entries whose vob the engine destroyed while still listed (a missed removal). Logs each. */
     void DropDeadEffectRef( std::vector<TrackedVobRef>& list, size_t index, const char* name );
 

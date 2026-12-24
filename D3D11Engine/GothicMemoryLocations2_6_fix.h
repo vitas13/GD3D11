@@ -659,6 +659,7 @@ struct GothicMemoryLocations {
     struct zCDecal {
         static const unsigned int Offset_DecalSettings = 0x34;
         static const unsigned int GetAlphaTestEnabled = 0x00556BE0;
+        static const unsigned int VTable = 0x00832084;
     };
 
     struct oCSpawnManager {
