@@ -226,7 +226,7 @@ bool D3D11ShadowRecorder::Prepare( D3D11GraphicsEngine& engine, const Request& r
 
     const auto& state = Engine::GAPI->GetRendererState();
     const auto& settings = state.RendererSettings;
-    if ( FeatureLevel10Compatibility || settings.MaxNumFaces != 0 || settings.GroundSnow || settings.SnowGeometry
+    if ( FeatureLevel10Compatibility || settings.MaxNumFaces != 0 || settings.GroundSnow || settings.SnowGeometry || settings.ActorSnow
         || settings.ObjectMaterialWaves || !settings.EnableShadows || !settings.DrawShadowGeometry || !Engine::GAPI->GetSky()->IsMainLightUp()
         || !Engine::GAPI->GetVegetationBoxes().empty() ) return false;
 
@@ -257,6 +257,14 @@ bool D3D11ShadowRecorder::Prepare( D3D11GraphicsEngine& engine, const Request& r
             Logging::Err( "ShadowRecorder: could not create a deferred context" );
             return false;
         }
+    }
+
+    for ( int i = request.NumCascades; i < MAX_CSM_CASCADES; ++i ) f.Targets[i].Reset();
+
+    f.MovedVobs.clear();
+    for ( VobInfo* vob : Engine::GAPI->GetDynamicallyAddedVobs() ) {
+        vob->MovedSlot = static_cast<uint32_t>( f.MovedVobs.size() );
+        f.MovedVobs.push_back( { vob, vob->WorldMatrix } );
     }
 
     f.Wind = g_windBuffer;
@@ -303,7 +311,8 @@ void D3D11ShadowRecorder::PrepareSkeletals( D3D11GraphicsEngine& engine, const R
     const bool culling = settings.IsShadowFrustumCullingEnabled();
     const XMVECTOR position = XMLoadFloat3( &request.Position );
     const XMVECTOR radiusSq = XMVectorReplicate( settings.SkeletalMeshDrawRadius * settings.SkeletalMeshDrawRadius );
-    const int skeletalCascades = std::clamp( settings.NumShadowCascades, 1, 3 );
+    const int skeletalCascades = settings.ShadowFrustumCullingMode == GothicRendererSettings::E_ShadowFrustumCulling::SHD_FRUSTUM_CULLING_DISABLED
+        ? MAX_CSM_CASCADES : std::clamp( settings.NumShadowCascades, 1, 3 );
     D3D11SkeletalPoseCache& poses = engine.GetSkeletalPoseCache();
 
     for ( SkeletalVobInfo* vob : Engine::GAPI->GetSkeletalMeshVobs() ) {
@@ -645,7 +654,8 @@ bool D3D11ShadowRecorder::Upload( Cascade& c, const std::vector<VobInfo*>& caste
         if ( batch == kNoBatch ) continue;
         const VobInfo& caster = *casters[i];
         VobInstanceInfo instance = {};
-        PackAffine3x4( instance.world, caster.WorldMatrix );
+        const bool moved = caster.MovedSlot < f.MovedVobs.size() && f.MovedVobs[caster.MovedSlot].Vob == &caster;
+        PackAffine3x4( instance.world, moved ? f.MovedVobs[caster.MovedSlot].World : caster.WorldMatrix );
         ApplyWaterBob( instance, caster );
         instance.prevWorld = instance.world;
         instance.color = caster.GroundColor;
@@ -878,4 +888,9 @@ bool D3D11ShadowRecorder::Submit( int index, ID3D11DeviceContext1* context ) {
 
 void D3D11ShadowRecorder::Discard() {
     for ( Cascade& c : m_Cascades ) c.List.Reset();
+}
+
+void D3D11ShadowRecorder::Release() {
+    Discard();
+    m_Frame = Frame();
 }

@@ -4230,6 +4230,7 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     rendererState.RasterizerState.FrontCounterClockwise = false;
     rendererState.RasterizerState.SetDirty();
 
+    UpdateWorldWaveSources();
     Engine::GAPI->StartCameraCollection();
     if ( rendererState.RendererSettings.EnableShadows ) {
         ShadowMaps->PrepareRender();
@@ -4284,7 +4285,6 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     RGResourceHandle specularResource;
     RGResourceHandle reactiveMaskResource;
     UpdateFarFieldBuffer();
-    UpdateWorldWaveSources();
     // Re-evaluate active renderer each frame (allows runtime switching)
     SelectActiveRenderer();
     ActiveSceneRenderer->AddGeometryPasses( graph, *this,
@@ -6682,6 +6682,10 @@ namespace {
         for ( auto const& [_, visual] : Engine::GAPI->GetStaticMeshVisuals() )
             if ( !visual->Instances.empty() ) out.push_back( visual );
     }
+}
+
+void D3D11GraphicsEngine::OnWorldMeshReset() {
+    if ( ShadowMaps ) ShadowMaps->ReleaseRecorder();
 }
 
 void D3D11GraphicsEngine::ClearVobInstances() {

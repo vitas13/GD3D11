@@ -5362,12 +5362,22 @@ namespace {
         return oCGame::GetHighlightInteractFocus() && oCGame::GetPlayer() ? oCGame::GetPlayer()->GetFocusVob() : nullptr;
     }
 
+    BspTreeVobVisitor& ThreadVisitor() {
+        thread_local BspTreeVobVisitor visitor{};
+        return visitor;
+    }
+
+    void ForgetSeenVobs() {
+        ThreadVisitor().ClearForReuse();
+    }
+
     template<void ( GothicAPI::*Job )()>
     bool RunGuarded( GothicAPI* api ) {
         __try {
             ( api->*Job )();
             return true;
         } __except ( ExpFilter( GetExceptionInformation(), GetExceptionCode() ) ) {
+            ForgetSeenVobs();
             return false;
         }
     }
@@ -5390,6 +5400,7 @@ void GothicAPI::StartCameraCollection() {
     constexpr int kMaxFailures = 5;
     if ( Proby::V[20] == 0 || c.Failures > kMaxFailures || CameraReplacementPtr || !IsBspMirrorBuilt() || !settings.DrawVOBs || settings.SortRenderQueue
         || settings.EnableOcclusionCulling || settings.FixViewFrustum || settings.ForceFOV
+        || settings.GroundSnow || settings.SnowGeometry || settings.ActorSnow
         || settings.RendererMode != GothicRendererSettings::E_RendererMode::RM_Deferred ) return;
     zCCamera* camera = GetSceneCamera();
     if ( !camera ) return;
@@ -9201,7 +9212,7 @@ void GothicAPI::CollectVisibleVobs( const RndCullContext& ctx ) {
     zCBspBase* rootBsp = tree->GetRootNode();
     BspInfo* root = &State->BspLeafVobLists[rootBsp];
 
-    thread_local BspTreeVobVisitor bspVobVisitor{};
+    BspTreeVobVisitor& bspVobVisitor = ThreadVisitor();
 
     // No leaf has anything for a pass that takes its static VOBs from the GPU scene and wants no mobs or lights.
     const bool walkTree = !ctx.drawFlags.SkipStaticVobs || ctx.drawFlags.CollectMobs || ctx.drawFlags.CollectLights;

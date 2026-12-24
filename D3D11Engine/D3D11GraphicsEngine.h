@@ -539,6 +539,7 @@ public:
 
     D3D11ShadowMap* GetShadowMaps() const { return ShadowMaps.get(); }
     void ClearVobInstances();
+    void OnWorldMeshReset() override;
 
     void SetFrameNeedsJitter() { m_FrameNeedsJitter = true; }
 

@@ -2,6 +2,7 @@
 #include <TlHelp32.h>
 #include "StackWalker.h"
 #include "LifetimeDebug.h"
+#include <mutex>
 
 namespace {
     class MyStackWalker : public StackWalker {
@@ -25,8 +26,12 @@ LONG WINAPI ExpFilter( EXCEPTION_POINTERS* pExp, DWORD dwExpCode ) {
     Logging::Err( "Hook fault #{}: exception {:08x} at {}{}", n, static_cast<unsigned>( dwExpCode ),
         static_cast<const void*>( pExp->ExceptionRecord ? pExp->ExceptionRecord->ExceptionAddress : nullptr ),
         LifetimeDebug::FailFast() ? " - -GFAILFAST: passing it on to the crash handler" : " - swallowed, state may now be inconsistent" );
-    MyStackWalker::GetSingleton().ShowCallstack( GetCurrentThread(), pExp->ContextRecord );
-    Logging::Flush();
+    static std::mutex s_Walk;
+    {
+        std::scoped_lock lock( s_Walk );
+        MyStackWalker::GetSingleton().ShowCallstack( GetCurrentThread(), pExp->ContextRecord );
+        Logging::Flush();
+    }
     return LifetimeDebug::FailFast() ? EXCEPTION_CONTINUE_SEARCH : EXCEPTION_EXECUTE_HANDLER;
 }
 

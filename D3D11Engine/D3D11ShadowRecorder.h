@@ -49,6 +49,8 @@ public:
     void Record( int cascade, const std::vector<VobInfo*>& casters );
     bool Submit( int cascade, ID3D11DeviceContext1* context );
     void Discard();
+    void Release();
+    bool HoldsResources() const { return m_Frame.WorldVertices != nullptr; }
 
     bool HoldsSkeletals() const { return m_Frame.Skeletals; }
     bool HasAnimatedCasters( int cascade ) const { return !m_Cascades[cascade].Morphs.empty(); }
@@ -125,6 +127,11 @@ private:
         uint32_t BonesOffset;
     };
 
+    struct MovedVob {
+        const VobInfo* Vob;
+        XMFLOAT4X4 World;
+    };
+
     struct Frame {
         std::array<VS_ExConstantBuffer_PerFrame, MAX_CSM_CASCADES> Cameras = {};
         std::array<Frustum, MAX_CSM_CASCADES> Frustums;
@@ -173,6 +180,7 @@ private:
         std::vector<SkeletalCaster> Casters;
         std::vector<SkeletalPart> Parts;
         std::vector<Attachment> Attachments;
+        std::vector<MovedVob> MovedVobs;
     };
 
     struct Cascade {

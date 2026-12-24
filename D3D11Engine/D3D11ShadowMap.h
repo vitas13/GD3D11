@@ -199,6 +199,8 @@ public:
         freeing what they read. */
     void WaitShadowCullingComplete();
 
+    void ReleaseRecorder();
+
 private:
     void JoinCascadeJobs();
 

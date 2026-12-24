@@ -603,6 +603,7 @@ struct VobInfo : public BaseVobInfo {
 
     /** Set on plants floating on wave-animated water; the instance builders add its offset (ApplyWaterBob). */
     std::unique_ptr<VobWaterBob> WaterBob;
+    uint32_t MovedSlot = 0;
 };
 
 class zCVobLight;

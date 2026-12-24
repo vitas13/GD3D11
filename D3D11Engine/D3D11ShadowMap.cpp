@@ -943,8 +943,16 @@ XRESULT D3D11ShadowMap::PrepareRender()
     return XR_SUCCESS;
 }
 
+void D3D11ShadowMap::ReleaseRecorder() {
+    JoinCascadeJobs();
+    if ( m_Recorder ) m_Recorder->Release();
+}
+
 bool D3D11ShadowMap::PrepareRecorder( int numCascades, bool isOutdoor ) {
-    if ( Proby::V[2] == 0 || !isOutdoor || m_useAtlas || !m_cascadedShadowMap ) return false;
+    if ( Proby::V[2] == 0 || !isOutdoor || m_useAtlas || !m_cascadedShadowMap ) {
+        if ( m_Recorder && m_Recorder->HoldsResources() ) m_Recorder->Release();
+        return false;
+    }
 
     if ( !m_Recorder ) m_Recorder = std::make_unique<D3D11ShadowRecorder>();
 
