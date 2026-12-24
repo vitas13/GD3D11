@@ -15,6 +15,7 @@
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -28,6 +29,7 @@ namespace {
     std::unordered_map<std::string, MaterialLayers::Layer> g_Layers;   // file stem -> layer
     std::unordered_map<zCMaterial*, bool> g_HasCache;                  // per material: has a layer file (cleared by Reload)
     bool g_Loaded = false;
+    std::atomic<bool> g_NoLayers = false;
 
     // Layer textures by upper-case name. Each holds the reference zCTexture::Load returned for the whole session (also
     // across Reload): the table may name their slots until the next FillTable, and a handful of textures is cheap.
@@ -75,10 +77,7 @@ namespace {
         return true;
     }
 
-    int LoadLocked() {
-        g_Layers.clear();
-        g_HasCache.clear();
-        g_Loaded = true;
+    int ReadLayerFiles() {
         std::error_code ec;
         if ( !std::filesystem::is_directory( kDir, ec ) ) return 0;
         for ( const auto& e : std::filesystem::directory_iterator( kDir, ec ) ) {
@@ -93,6 +92,16 @@ namespace {
                 g_Layers[Upper( p.stem().string() )] = std::move( layer );
         }
         return static_cast<int>( g_Layers.size() );
+    }
+
+    int LoadLocked() {
+        g_NoLayers.store( false, std::memory_order_release );
+        g_Layers.clear();
+        g_HasCache.clear();
+        g_Loaded = true;
+        const int count = ReadLayerFiles();
+        g_NoLayers.store( count == 0, std::memory_order_release );
+        return count;
     }
 
     const MaterialLayers::Layer* FindLocked( zCMaterial* mat ) {
@@ -139,6 +148,7 @@ int MaterialLayers::Reload() {
 
 bool MaterialLayers::Has( zCMaterial* mat ) {
     if ( !mat ) return false;
+    if ( Proby::V[5] && g_NoLayers.load( std::memory_order_acquire ) ) return false;
     std::lock_guard lock( g_Mutex );
     if ( auto it = g_HasCache.find( mat ); it != g_HasCache.end() ) return it->second;
     const bool has = FindLocked( mat ) != nullptr;
