@@ -21,6 +21,7 @@ namespace {
     using namespace std::string_view_literals;
 
     constexpr int kSwitchMesh = 14;
+    constexpr int kSwitchOctree = 15;
     constexpr int kSwitchLeafVobs = 16;
     constexpr int kSwitchVerify = 17;
     constexpr DWORD kVerifyLogMs = 5000;
@@ -313,6 +314,93 @@ namespace {
         }
     }
 
+    struct OctreeNode {
+        const OctreeNode* Children[8];
+        float Min[3];
+        float Max[3];
+        unsigned char Flags;
+        unsigned char Unknown39[0x03];
+        void* const* Polygons;
+        int PolygonsAllocated;
+        int NumPolygons;
+    };
+    static_assert( offsetof( OctreeNode, Min ) == 0x20 && offsetof( OctreeNode, Flags ) == 0x38 );
+    static_assert( offsetof( OctreeNode, NumPolygons ) == 0x44 && sizeof( OctreeNode ) == 0x48 );
+    constexpr unsigned char kOctreeLeaf = 0x04;
+
+    const GrowArrayFn s_growPolygonArray = reinterpret_cast<GrowArrayFn>( 0x0053C260 );
+
+    using CollectOctreePolygonsFn = void( __fastcall* )( void*, void*, PointerArray*, const OctreeNode* );
+    CollectOctreePolygonsFn s_collectOctreePolygons = reinterpret_cast<CollectOctreePolygonsFn>( 0x0053AFF0 );
+
+    const float* const s_rayOrigin = reinterpret_cast<const float*>( 0x008D49B4 );
+    const float* const s_rayEnd = reinterpret_cast<const float*>( 0x008D4950 );
+
+    __m128 LoadPair( const float* v ) {
+        return _mm_castpd_ps( _mm_load_sd( reinterpret_cast<const double*>( v ) ) );
+    }
+
+    __m128 LoadVector( const float* v ) {
+        return _mm_movelh_ps( LoadPair( v ), _mm_load_ss( v + 2 ) );
+    }
+
+    __m128 Choose( __m128 mask, __m128 yes, __m128 no ) {
+        return _mm_or_ps( _mm_and_ps( mask, yes ), _mm_andnot_ps( mask, no ) );
+    }
+
+    struct BoxRay {
+        BoxRay( const float* origin, const float* end ) : Origin( LoadVector( origin ) ) {
+            const __m128 direction = _mm_sub_ps( LoadVector( end ), Origin );
+            const __m128 length = _mm_andnot_ps( _mm_set1_ps( -0.0f ), direction );
+            Flat = _mm_and_ps( _mm_cmplt_ps( length, _mm_set1_ps( 0.0001f ) ), _mm_castsi128_ps( _mm_setr_epi32( -1, -1, -1, 0 ) ) );
+            const __m128 directionZ = _mm_shuffle_ps( direction, direction, _MM_SHUFFLE( 2, 2, 2, 2 ) );
+            const __m128 flatZ = _mm_shuffle_ps( Flat, Flat, _MM_SHUFFLE( 2, 2, 2, 2 ) );
+            const __m128d one = _mm_set1_pd( 1.0 );
+            InverseXY = _mm_andnot_pd( _mm_castps_pd( _mm_unpacklo_ps( Flat, Flat ) ), _mm_div_pd( one, _mm_cvtps_pd( direction ) ) );
+            InverseZ = _mm_andnot_pd( _mm_castps_pd( flatZ ), _mm_div_pd( one, _mm_cvtps_pd( directionZ ) ) );
+            OriginXY = _mm_cvtps_pd( Origin );
+            OriginZ = _mm_cvtps_pd( _mm_shuffle_ps( Origin, Origin, _MM_SHUFFLE( 2, 2, 2, 2 ) ) );
+        }
+
+        __m128d OriginXY, OriginZ, InverseXY, InverseZ;
+        __m128 Origin, Flat;
+    };
+
+    __forceinline bool Crosses( const BoxRay& ray, const OctreeNode& node ) {
+        const __m128 minXY = LoadPair( node.Min );
+        const __m128 maxXY = LoadPair( node.Max );
+        const __m128 minMaxZ = _mm_unpacklo_ps( _mm_load_ss( node.Min + 2 ), _mm_load_ss( node.Max + 2 ) );
+        const __m128 toMinXY = _mm_cvtpd_ps( _mm_mul_pd( _mm_sub_pd( _mm_cvtps_pd( minXY ), ray.OriginXY ), ray.InverseXY ) );
+        const __m128 toMaxXY = _mm_cvtpd_ps( _mm_mul_pd( _mm_sub_pd( _mm_cvtps_pd( maxXY ), ray.OriginXY ), ray.InverseXY ) );
+        const __m128 toMinMaxZ = _mm_cvtpd_ps( _mm_mul_pd( _mm_sub_pd( _mm_cvtps_pd( minMaxZ ), ray.OriginZ ), ray.InverseZ ) );
+        const __m128 toMin = _mm_movelh_ps( toMinXY, toMinMaxZ );
+        const __m128 toMax = _mm_shuffle_ps( toMaxXY, toMinMaxZ, _MM_SHUFFLE( 1, 1, 1, 0 ) );
+        const __m128 nearSides = Choose( ray.Flat, _mm_set1_ps( -FLT_MAX ), _mm_min_ps( toMax, toMin ) );
+        const __m128 farSides = Choose( ray.Flat, _mm_set1_ps( FLT_MAX ), _mm_max_ps( toMin, toMax ) );
+        const __m128 entry = _mm_max_ss( nearSides, _mm_max_ss( _mm_shuffle_ps( nearSides, nearSides, _MM_SHUFFLE( 1, 1, 1, 1 ) ), _mm_movehl_ps( nearSides, nearSides ) ) );
+        const __m128 leave = _mm_min_ss( farSides, _mm_min_ss( _mm_shuffle_ps( farSides, farSides, _MM_SHUFFLE( 1, 1, 1, 1 ) ), _mm_movehl_ps( farSides, farSides ) ) );
+
+        const __m128 boxMin = _mm_movelh_ps( minXY, minMaxZ );
+        const __m128 boxMax = _mm_shuffle_ps( maxXY, minMaxZ, _MM_SHUFFLE( 1, 1, 1, 0 ) );
+        const __m128 outside = _mm_and_ps( ray.Flat, _mm_or_ps( _mm_cmplt_ps( ray.Origin, boxMin ), _mm_cmplt_ps( boxMax, ray.Origin ) ) );
+        const __m128 entryAndZero = _mm_unpacklo_ps( entry, _mm_setzero_ps() );
+        const __m128 reached = _mm_cmpge_ps( _mm_shuffle_ps( leave, _mm_set1_ps( 1.0f ), _MM_SHUFFLE( 0, 0, 0, 0 ) ), _mm_movelh_ps( entryAndZero, entryAndZero ) );
+        return _mm_movemask_ps( _mm_andnot_ps( outside, reached ) ) == 0xF;
+    }
+
+    void CollectOctreePolygons( const BoxRay& ray, const OctreeNode& node, PointerArray& found ) {
+        const bool leaf = ( node.Flags & kOctreeLeaf ) != 0;
+        if ( leaf && node.NumPolygons <= 0 ) return;
+        if ( !Crosses( ray, node ) ) return;
+        if ( !leaf ) {
+            for ( const OctreeNode* child : node.Children ) CollectOctreePolygons( ray, *child, found );
+            return;
+        }
+        MakeRoom( found, node.NumPolygons, s_growPolygonArray );
+        memcpy( found.Items + found.Count, node.Polygons, node.NumPolygons * sizeof( void* ) );
+        found.Count += node.NumPolygons;
+    }
+
     enum class Match { Exact, Close, Different };
 
     struct Tally {
@@ -324,8 +412,9 @@ namespace {
     };
 
     Tally s_meshTally{ "mesh triangles" };
+    Tally s_octreeTally{ "octree polygons" };
     Tally s_leafVobsTally{ "leaf vobs" };
-    Tally* const s_tallies[] = { &s_meshTally, &s_leafVobsTally };
+    Tally* const s_tallies[] = { &s_meshTally, &s_octreeTally, &s_leafVobsTally };
 
     void LogTallies() {
         static DWORD s_logged = GetTickCount();
@@ -429,6 +518,36 @@ namespace {
         s_collectLeafVobs( leaf, found, box, flags );
     }
 
+    bool s_insideEngineOctree = false;
+
+    void RunEngineOctree( void* turbo, PointerArray* found, const OctreeNode* node ) {
+        s_insideEngineOctree = true;
+        s_collectOctreePolygons( turbo, nullptr, found, node );
+        s_insideEngineOctree = false;
+    }
+
+    void VerifyCollectOctreePolygons( void* turbo, PointerArray* found, const OctreeNode* node ) {
+        static PointerArray s_ours{};
+        s_ours.Count = 0;
+        CollectOctreePolygons( BoxRay( s_rayOrigin, s_rayEnd ), *node, s_ours );
+        const int first = found->Count;
+        RunEngineOctree( turbo, found, node );
+        const int added = found->Count - first;
+        const bool same = added == s_ours.Count && ( added == 0 || memcmp( found->Items + first, s_ours.Items, added * sizeof( void* ) ) == 0 );
+        Count( s_octreeTally, same ? Match::Exact : Match::Different, [&] {
+            return std::format( "octree {} box {} to {}, origin {}, end {}, engine: {} polygons, ours: {} polygons",
+                static_cast<const void*>( node ), Text( node->Min ), Text( node->Max ), Text( s_rayOrigin ), Text( s_rayEnd ), added, s_ours.Count );
+        } );
+    }
+
+    void __fastcall HookedCollectOctreePolygons( void* turbo, void*, PointerArray* found, const OctreeNode* node ) {
+        if ( s_insideEngineOctree ) return s_collectOctreePolygons( turbo, nullptr, found, node );
+        ZoneScopedN( "zCRayTurbo::TraverseTree" );
+        if ( Proby::V[kSwitchVerify] ) return VerifyCollectOctreePolygons( turbo, found, node );
+        if ( Proby::V[kSwitchOctree] ) return CollectOctreePolygons( BoxRay( s_rayOrigin, s_rayEnd ), *node, *found );
+        RunEngineOctree( turbo, found, node );
+    }
+
     template<class Function>
     void Attach( Function* original, Function hook, const char* name, std::string_view prologue ) {
         const auto* code = reinterpret_cast<const unsigned char*>( *original );
@@ -447,6 +566,7 @@ namespace {
 void EngineSSE::Hook() {
 #if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER) && !defined(BUILD_SPACER_NET)
     Attach( &s_meshTraceRay, &HookedMeshTraceRay, "zCProgMeshProto::TraceRay", "\x83\xEC\x20\x8B\x54\x24\x30\x53\x8B\xD9"sv );
+    Attach( &s_collectOctreePolygons, &HookedCollectOctreePolygons, "zCRayTurbo::TraverseTree", "\x83\xEC\x18\x53\x55\x56\x8B\x74\x24\x28"sv );
     Attach( &s_collectLeafVobs, &HookedCollectLeafVobs, "zCBspLeaf::TraceRayCollectVobs", "\x83\xEC\x08\x53\x55\x8B\xE9\x8B\x45\x34"sv );
 #endif
 }
