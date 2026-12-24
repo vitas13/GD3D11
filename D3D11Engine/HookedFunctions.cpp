@@ -1,5 +1,6 @@
 #include "WaterSwim.h"
 #include "SnowTracks.h"
+#include "EngineShortcuts.h"
 #include "pch.h"
 #include "HookedFunctions.h"
 
@@ -71,6 +72,7 @@ void HookedFunctionInfo::InitHooks() {
     zCModelPrototype::Hook();
     oCSpawnManager::Hook();
     zCVob::Hook();
+    EngineShortcuts::Hook();
     zCTexture::Hook();
     //zCThread::Hook();
     zCResourceManager::Hook();
