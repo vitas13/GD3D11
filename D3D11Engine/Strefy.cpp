@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <format>
 #include <fstream>
 #include <mutex>
 #include <vector>
@@ -22,17 +23,33 @@ namespace Strefy {
         unsigned long long g_CalibrationTicks = 0;
         long long g_CalibrationQpc = 0;
 
+        enum class Label { None, This, ThisNpc, ArgText };
+
         struct Probe {
             unsigned Address;
             const char* Name;
+            Label Text = Label::None;
             void* Original = nullptr;
+        };
+
+        struct Event {
+            const char* Name;
+            char Text[48];
+            unsigned long long Ticks;
         };
 
         struct Pending {
             void* Return;
             unsigned long long Start;
+            const Probe* Source;
             bool Counted;
+            char Text[48];
         };
+
+        constexpr double kReportedMs = 0.25;
+        double g_SlowMs = 0.0;
+        std::string g_SlowPath;
+        std::vector<Event> g_Events;
 
         constexpr int kMaxPending = 512;
         Pending g_Pending[kMaxPending];
@@ -92,6 +109,29 @@ namespace Strefy {
             { 0x50E440, "S zCAIPlayer::CalcStateVars" },
             { 0x50DC40, "S zCAIPlayer::CheckPhysics" },
             { 0x579170, "S zCModel::CalcModelBBox3DWorld" },
+            { 0x7780B0, "S oCSpawnManager::CheckInsertNpc" },
+            { 0x7792E0, "S oCSpawnManager::CheckRemoveNpc" },
+            { 0x745D40, "S oCNpc::Enable", Label::ThisNpc },
+            { 0x745A20, "S oCNpc::Disable", Label::ThisNpc },
+            { 0x738480, "S oCNpc::InitModel", Label::ThisNpc },
+            { 0x738350, "S oCNpc::SetAdditionalVisuals", Label::ThisNpc },
+            { 0x5F54D0, "S zCTexture::LoadResourceData", Label::This },
+            { 0x5F4360, "S zCTexture::LoadSingle", Label::ArgText },
+            { 0x589250, "S zCModelPrototype::Load", Label::ArgText },
+            { 0x5A01D0, "S zCModelMeshLib::LoadMDM(a)" },
+            { 0x5A07A0, "S zCModelMeshLib::LoadMDM(b)" },
+            { 0x5A3900, "S zCMorphMeshProto::Load", Label::ArgText },
+            { 0x5C7180, "S zCProgMeshProto::Load(a)", Label::ArgText },
+            { 0x5CD270, "S zCProgMeshProto::Load(b)", Label::This },
+            { 0x4ED960, "S zCSndSys_MSS::LoadSoundFX", Label::ArgText },
+            { 0x4EE120, "S zCSndSys_MSS::LoadSoundFXScript", Label::ArgText },
+            { 0x5DD040, "S zCResourceManager::CacheIn" },
+            { 0x5DCF60, "S zCResourceManager::LoadResource" },
+            { 0x5DCA30, "S zCResourceManager::PurgeCaches" },
+            { 0x448D30, "S zFILE_VDFS::Open(a)" },
+            { 0x449120, "S zFILE_VDFS::Open(b)" },
+            { 0x53AB90, "S zCRayTurboAdmin::GetOrCreate" },
+            { 0x52BCD0, "S zCBspTree::DisposeTree" },
         };
 
         long long Qpc() {
@@ -108,8 +148,8 @@ namespace Strefy {
         }
 
         void Clear( Node& node ) {
-            node.Ticks = 0;
-            node.Calls = 0;
+            node.Ticks = node.SeenTicks = 0;
+            node.Calls = node.SeenCalls = 0;
             for ( Node* child = node.Child; child; child = child->Next ) Clear( *child );
         }
 
@@ -126,6 +166,51 @@ namespace Strefy {
                 fprintf( file, "%d\t%.4f\t%.4f\t%.2f\t%s\n", depth, own, own - inside, node.Calls * callScale, node.Name );
             for ( const Node* child : children )
                 if ( child->Ticks * scale >= threshold ) Print( file, *child, depth + 1, scale, callScale, threshold );
+        }
+
+        unsigned long long Settle( Node& node, int depth, double perMs, std::string* report ) {
+            const unsigned long long ticks = node.Ticks - node.SeenTicks;
+            const unsigned calls = node.Calls - node.SeenCalls;
+            node.SeenTicks = node.Ticks;
+            node.SeenCalls = node.Calls;
+            unsigned long long inside = 0;
+            std::string below;
+            for ( Node* child = node.Child; child; child = child->Next )
+                inside += Settle( *child, depth + 1, perMs, report ? &below : nullptr );
+            if ( report ) {
+                if ( node.Parent && ticks / perMs >= kReportedMs )
+                    *report += std::format( "Z\t{}\t{:.2f}\t{:.2f}\t{}\t{}\n", depth, ticks / perMs,
+                        ( ticks - std::min( ticks, inside ) ) / perMs, calls, node.Name );
+                *report += below;
+            }
+            return ticks;
+        }
+
+        void ReportSlowFrame( double ms, double perMs, std::string& report ) {
+            const unsigned char* player = *reinterpret_cast<const unsigned char* const*>( 0xAB2684 );
+            const auto coordinate = [player]( int offset ) { return player ? *reinterpret_cast<const float*>( player + offset ) : 0.0f; };
+            FILE* file = fopen( g_SlowPath.c_str(), "ab" );
+            if ( !file ) return;
+            fprintf( file, "F\t%.2f\t%u\t%.0f\t%.0f\t%.0f\n%s", ms, g_Frames, coordinate( 0x48 ), coordinate( 0x58 ), coordinate( 0x68 ), report.c_str() );
+            for ( const Event& event : g_Events )
+                if ( event.Ticks / perMs >= kReportedMs ) fprintf( file, "E\t%.2f\t%s\t%s\n", event.Ticks / perMs, event.Name, event.Text );
+            fclose( file );
+        }
+
+        void SettleFrame( unsigned long long frameTicks ) {
+            const double perMs = TicksPerMs();
+            const double ms = frameTicks / perMs;
+            const bool slow = ms >= g_SlowMs;
+            std::string report;
+            {
+                std::lock_guard lock( g_Lock );
+                for ( Thread* thread = g_Threads; thread; thread = thread->Next ) {
+                    if ( slow ) report += thread->Id == g_MainThread ? "T\tmain\n" : "T\tworker\n";
+                    Settle( thread->Root, 0, perMs, slow ? &report : nullptr );
+                }
+            }
+            if ( slow ) ReportSlowFrame( ms, perMs, report );
+            g_Events.clear();
         }
 
         std::string Dump( const std::string& path, double threshold ) {
@@ -145,11 +230,33 @@ namespace Strefy {
 
         void ExitStub();
 
+        const char* TextOf( const void* string ) {
+            const auto* slot = reinterpret_cast<const char* const*>( static_cast<const unsigned char*>( string ) + 8 );
+            if ( !string || IsBadReadPtr( slot, sizeof( *slot ) ) ) return nullptr;
+            return IsBadReadPtr( *slot, 1 ) ? nullptr : *slot;
+        }
+
+        const char* LabelText( const Probe& probe, void* const* returnSlot ) {
+            const auto* self = static_cast<const unsigned char*>( returnSlot[-3] );
+            switch ( probe.Text ) {
+            case Label::This: return self ? TextOf( self + 0x10 ) : nullptr;
+            case Label::ThisNpc: return self ? TextOf( self + 0x124 ) : nullptr;
+            case Label::ArgText: return TextOf( returnSlot[1] );
+            default: return nullptr;
+            }
+        }
+
         void __cdecl ProbeEnter( Probe* probe, void** returnSlot ) {
             if ( GetCurrentThreadId() != g_MainThread || g_Depth >= kMaxPending ) return;
             Pending& pending = g_Pending[g_Depth++];
             pending.Return = *returnSlot;
             pending.Counted = On.load( std::memory_order_relaxed );
+            pending.Source = probe;
+            pending.Text[0] = 0;
+            if ( pending.Counted && g_SlowMs > 0.0 && probe->Text != Label::None ) {
+                const char* text = LabelText( *probe, returnSlot );
+                strncpy_s( pending.Text, text ? text : "-", _TRUNCATE );
+            }
             *returnSlot = reinterpret_cast<void*>( &ExitStub );
             if ( !pending.Counted ) return;
             Enter( probe, probe->Name );
@@ -158,7 +265,13 @@ namespace Strefy {
 
         void* __cdecl ProbeLeave() {
             const Pending& pending = g_Pending[--g_Depth];
-            if ( pending.Counted ) Leave( Tls, pending.Start );
+            if ( pending.Counted ) {
+                if ( pending.Text[0] && g_Events.size() < 4096 ) {
+                    Event& event = g_Events.emplace_back( Event{ pending.Source->Name, {}, __rdtsc() - pending.Start } );
+                    memcpy( event.Text, pending.Text, sizeof( event.Text ) );
+                }
+                Leave( Tls, pending.Start );
+            }
             return pending.Return;
         }
 
@@ -248,6 +361,7 @@ namespace Strefy {
         if ( On.load( std::memory_order_relaxed ) && g_LastFrame ) {
             g_FrameTicks += now - g_LastFrame;
             ++g_Frames;
+            if ( g_SlowMs > 0.0 ) SettleFrame( now - g_LastFrame );
         }
         g_LastFrame = now;
     }
@@ -270,11 +384,17 @@ namespace Strefy {
             return "OK";
         }
         if ( arg == "silnik" ) return InstallProbes();
+        if ( arg.starts_with( "wolne" ) ) {
+            g_SlowMs = arg.size() > 6 ? atof( arg.c_str() + 6 ) : 0.0;
+            g_SlowPath = dir + "strefy_wolne.txt";
+            g_Events.reserve( 4096 );
+            return std::format( "OK slow frames from {:.1f} ms", g_SlowMs );
+        }
         if ( arg.starts_with( "dump" ) ) {
             const std::string name = arg.size() > 5 ? arg.substr( 5 ) : "strefy.tsv";
             return Dump( dir + name, 0.002 );
         }
-        return "ERR usage: strefy on|off|reset|silnik|dump [file]";
+        return "ERR usage: strefy on|off|reset|silnik|wolne MS|dump [file]";
     }
 }
 

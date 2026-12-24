@@ -12,7 +12,9 @@ namespace Strefy {
         Node* Child = nullptr;
         Node* Next = nullptr;
         unsigned long long Ticks = 0;
+        unsigned long long SeenTicks = 0;
         unsigned Calls = 0;
+        unsigned SeenCalls = 0;
     };
 
     struct Thread {
