@@ -1,0 +1,58 @@
+name: symbole
+on:
+  push:
+    branches: ['archolos-symbole']
+jobs:
+  symbole:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { tag: nightly-50665969139, build: 74a94b4 }
+          - { tag: nightly-51199931582, build: c27ebb478 }
+    steps:
+      - run: sudo apt-get update -q && sudo apt-get install -y -q llvm-18 > /dev/null
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download ${{ matrix.tag }} -R kirides/GD3D11 -p '*debug.zip' -O debug.zip
+          unzip -l debug.zip | grep -i -E 'pdb|dll' || true
+          unzip -j -o debug.zip '*g2a.pdb' '*g2a.dll' '*GDX_Fixes.pdb' '*GDX_Fixes.dll' -d bin
+          mkdir -p out
+          for m in g2a GDX_Fixes; do
+            llvm-pdbutil-18 dump --section-headers bin/$m.pdb > out/$m.sections.txt || true
+            llvm-pdbutil-18 dump --publics bin/$m.pdb > pub.txt || true
+            llvm-pdbutil-18 dump --symbols bin/$m.pdb > sym.txt || true
+            python3 - "$m" <<'PY'
+          import re, sys
+          m = sys.argv[1]
+          out = {}
+          pend = None
+          for line in open('sym.txt', errors='replace'):
+              a = re.search(r'S_[GL]PROC32(?:_ID)? \[size = \d+\] `(.*)`', line)
+              if a: pend = a.group(1); continue
+              if pend:
+                  b = re.search(r'addr = (\w+):(\w+), code size = (\d+)', line)
+                  if b: out[(int(b.group(1)), int(b.group(2)))] = (int(b.group(3)), pend); pend = None
+          pend = None
+          for line in open('pub.txt', errors='replace'):
+              a = re.search(r'S_PUB32 \[size = \d+\] `(.*)`', line)
+              if a: pend = a.group(1); continue
+              if pend:
+                  b = re.search(r'flags = (\S+), addr = (\w+):(\w+)', line)
+                  if b:
+                      k = (int(b.group(2)), int(b.group(3)))
+                      if k not in out: out[k] = (0, pend)
+                  pend = None
+          with open(f'out/{m}.sym.tsv', 'w') as f:
+              for (s, o), (n, name) in sorted(out.items()): f.write(f'{s}\t{o}\t{n}\t{name}\n')
+          print(m, len(out))
+          PY
+          done
+          sha256sum bin/* | tee out/sha256.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: symbole-${{ matrix.build }}
+          path: out
+          compression-level: 9
+          retention-days: 14
