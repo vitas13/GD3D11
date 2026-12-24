@@ -5438,7 +5438,8 @@ bool GothicAPI::TakeCameraVobs( LegacyRenderQueueProxy& queue, const RndCullCont
 
     queue.vobs.insert( queue.vobs.end(), c.Vobs.begin(), c.Vobs.end() );
     queue.skeltalVobs.insert( queue.skeltalVobs.end(), c.Mobs.begin(), c.Mobs.end() );
-    queue.transparent.insert( queue.transparent.end(), c.Transparent.begin(), c.Transparent.end() );
+    queue.transparent.insert( queue.transparent.end(),
+        std::make_move_iterator( c.Transparent.begin() ), std::make_move_iterator( c.Transparent.end() ) );
 
     RndCullContext listed = ctx;
     listed.queue = &queue;
