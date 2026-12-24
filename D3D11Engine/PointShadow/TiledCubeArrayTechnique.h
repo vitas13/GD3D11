@@ -36,6 +36,7 @@ public:
     int GetStaticSlot() const { return m_StaticSlot; }
     int GetDynSlot() const { return m_DynSlot; }
     const PointLightSlotSelector* GetSlotSelector() const { return m_SlotSel; }
+    D3D11PointLight& GetLight() const { return m_Light; }
     ID3D11Texture2D* GetStaticCubeTexture() const;
 
     /** The per-frame entry point: the selector has already decided what this light does, so unlike the
@@ -54,6 +55,7 @@ private:
     RenderToDepthStencilBuffer* m_StaticTarget = nullptr;
     RenderToDepthStencilBuffer* m_DynTarget = nullptr;
     PointLightSlotSelector* m_SlotSel = nullptr;
+    int m_HolderIndex = -1;
 };
 
 class TiledCubeArrayTechnique final : public IPointShadowTechnique {
