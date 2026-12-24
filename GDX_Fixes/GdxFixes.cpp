@@ -29,6 +29,7 @@ namespace {
         &Fixes::VdfsLaaMessage,
         &Fixes::ProgressThrottle,
         &Fixes::EnterWorldWait,
+        &Fixes::SpawnSpread,
         &Fixes::RemoveVobFromLeafs,
         &Fixes::RayPolyIntersectionSSE,
         &Fixes::ReleaseVobLightRefsOnce,
