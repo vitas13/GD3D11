@@ -464,6 +464,9 @@ namespace {
         constexpr BYTE kEnableCallCode[] = { 0xFF, 0x90, 0xCC, 0x00, 0x00, 0x00, 0xEB, 0x0B };
         constexpr DWORD kPassJump = 0x00777C5C;
         constexpr BYTE kPassJumpCode[] = { 0xE9, 0x4F, 0x04, 0x00, 0x00 };
+        constexpr DWORD kListedReady = 0x00778766;
+        constexpr BYTE kListedReadyCode[] = { 0x8B, 0x03, 0x55, 0x8D, 0x8C, 0x24, 0xB8, 0x00, 0x00, 0x00 };
+        constexpr DWORD kListedNext = 0x007787A4;
         constexpr DWORD kCheckInsertNpc = 0x007780B0;
         constexpr DWORD kPassInterval = 0x008BACCC;
 
@@ -480,6 +483,8 @@ namespace {
         bool s_InPass = false;
         bool s_InsertedOne = false;
         bool s_SomeWait = false;
+        DWORD s_AfterListedReady = kListedReady + sizeof( kListedReadyCode );
+        DWORD s_ListedNext = kListedNext;
 
         void Forget() {
             s_Tried.clear();
@@ -501,10 +506,31 @@ namespace {
             s_InPass = true;
         }
 
+        bool __fastcall MustListedWait() {
+            if ( !s_InPass ) return false;
+            if ( s_InsertedOne ) return s_SomeWait = true;
+            s_InsertedOne = true;
+            return false;
+        }
+
+        __declspec( naked ) void InsertListed() {
+            __asm {
+                call MustListedWait
+                test al, al
+                jne wait
+                mov eax, [ebx]
+                push ebp
+                lea ecx, [esp + 0xB8]
+                jmp dword ptr [s_AfterListedReady]
+            wait:
+                jmp dword ptr [s_ListedNext]
+            }
+        }
+
         void KeepRespawnDelays( const void* manager, float interval ) {
             void* const* nodes = At<void* const*>( manager, kManagerNodes );
             for ( int i = 0; i < At<int>( manager, kManagerNodeCount ); ++i )
-                if ( nodes[i] ) At<float>( nodes[i], kNodeDelay ) += interval;
+                if ( nodes[i] && At<float>( nodes[i], kNodeDelay ) > 0.0f ) At<float>( nodes[i], kNodeDelay ) += interval;
         }
 
         void __fastcall RunPass( void* manager ) {
@@ -527,7 +553,8 @@ namespace {
 
         void Hook() {
             if ( memcmp( reinterpret_cast<const void*>( kEnableCall ), kEnableCallCode, sizeof( kEnableCallCode ) ) != 0
-                || memcmp( reinterpret_cast<const void*>( kPassJump ), kPassJumpCode, sizeof( kPassJumpCode ) ) != 0 ) {
+                || memcmp( reinterpret_cast<const void*>( kPassJump ), kPassJumpCode, sizeof( kPassJumpCode ) ) != 0
+                || memcmp( reinterpret_cast<const void*>( kListedReady ), kListedReadyCode, sizeof( kListedReadyCode ) ) != 0 ) {
                 Logging::Wrn( "Inserting people: the engine's code is already changed, left as it is" );
                 return;
             }
@@ -535,6 +562,7 @@ namespace {
             At<DWORD>( call, 1 ) = reinterpret_cast<DWORD>( &InsertNpc ) - kEnableCall - 5;
             PatchGuard::Write( kEnableCall, call, sizeof( call ), "PatchCall" );
             PatchJMP( kPassJump, reinterpret_cast<DWORD>( &RunPass ) );
+            PatchJMP( kListedReady, reinterpret_cast<DWORD>( &InsertListed ) );
         }
     }
 }
