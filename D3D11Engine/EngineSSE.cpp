@@ -9,8 +9,10 @@
 #include <emmintrin.h>
 #include <format>
 #include <intrin.h>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER) && !defined(BUILD_SPACER_NET)
 #pragma float_control( precise, on, push )
@@ -19,6 +21,7 @@ namespace {
     using namespace std::string_view_literals;
 
     constexpr int kSwitchMesh = 14;
+    constexpr int kSwitchLeafVobs = 16;
     constexpr int kSwitchVerify = 17;
     constexpr DWORD kVerifyLogMs = 5000;
 
@@ -27,6 +30,7 @@ namespace {
     constexpr int kRayTestWater = 0x200;
     constexpr int kRayTwoSided = 0x400;
     constexpr int kRayFirstHit = 0x1000;
+    constexpr int kRayTestHelpers = 0x2000;
 
     constexpr int kMaterialGroupWater = 5;
     constexpr unsigned char kMaterialOpaque = 1;
@@ -250,6 +254,67 @@ namespace {
         return report.Hit;
     }
 
+    struct PointerArray {
+        void** Items;
+        int Allocated;
+        int Count;
+    };
+    static_assert( sizeof( PointerArray ) == 0x0C );
+
+    struct RayBox {
+        float Min[3];
+        float Max[3];
+    };
+
+    struct LeafVob {
+        unsigned char Unknown00[0x2C];
+        int LastRay;
+        unsigned char Unknown30[0x4C];
+        float MinMax[6];
+    };
+    static_assert( offsetof( LeafVob, LastRay ) == 0x2C && offsetof( LeafVob, MinMax ) == 0x7C );
+
+    struct BspLeaf {
+        unsigned char Unknown00[0x2C];
+        LeafVob* const* Vobs;
+        int VobsAllocated;
+        int NumVobs;
+    };
+    static_assert( offsetof( BspLeaf, Vobs ) == 0x2C && offsetof( BspLeaf, NumVobs ) == 0x34 );
+
+    using GrowArrayFn = void( __fastcall* )( PointerArray*, void*, int );
+    const GrowArrayFn s_growVobArray = reinterpret_cast<GrowArrayFn>( 0x00418540 );
+
+    using CollectLeafVobsFn = void( __fastcall* )( const BspLeaf*, PointerArray*, const RayBox*, int );
+    CollectLeafVobsFn s_collectLeafVobs = reinterpret_cast<CollectLeafVobsFn>( 0x00531720 );
+
+    int& s_rayStamp = *reinterpret_cast<int*>( 0x0089FE94 );
+    int& s_vobsNearRays = *reinterpret_cast<int*>( 0x008D495C );
+
+    void MakeRoom( PointerArray& list, int count, GrowArrayFn grow ) {
+        while ( list.Allocated < list.Count + count ) grow( &list, nullptr, list.Allocated < 16 ? 16 : list.Allocated / 2 );
+    }
+
+    void CollectLeafVobs( const BspLeaf& leaf, PointerArray& found, const RayBox& box ) {
+        const int count = leaf.NumVobs;
+        if ( count <= 0 ) return;
+        s_vobsNearRays += count;
+        const int stamp = s_rayStamp;
+        constexpr float kInfinity = std::numeric_limits<float>::infinity();
+        const __m128 upper = _mm_setr_ps( box.Max[0], box.Max[1], box.Max[2], kInfinity );
+        const __m128 lower = _mm_setr_ps( -kInfinity, box.Min[0], box.Min[1], box.Min[2] );
+        for ( int i = 0; i < count; ++i ) {
+            LeafVob* vob = leaf.Vobs[i];
+            if ( vob->LastRay == stamp ) continue;
+            const __m128 below = _mm_cmple_ps( _mm_loadu_ps( vob->MinMax ), upper );
+            const __m128 above = _mm_cmple_ps( lower, _mm_loadu_ps( vob->MinMax + 2 ) );
+            if ( _mm_movemask_ps( _mm_and_ps( below, above ) ) != 0xF ) continue;
+            MakeRoom( found, 1, s_growVobArray );
+            found.Items[found.Count++] = vob;
+            vob->LastRay = stamp;
+        }
+    }
+
     enum class Match { Exact, Close, Different };
 
     struct Tally {
@@ -261,7 +326,8 @@ namespace {
     };
 
     Tally s_meshTally{ "mesh triangles" };
-    Tally* const s_tallies[] = { &s_meshTally };
+    Tally s_leafVobsTally{ "leaf vobs" };
+    Tally* const s_tallies[] = { &s_meshTally, &s_leafVobsTally };
 
     void LogTallies() {
         static DWORD s_logged = GetTickCount();
@@ -334,6 +400,37 @@ namespace {
         return s_meshTraceRay( mesh, nullptr, origin, direction, flags, report );
     }
 
+    void VerifyCollectLeafVobs( const BspLeaf* leaf, PointerArray* found, const RayBox* box, int flags ) {
+        static PointerArray s_ours{};
+        static std::vector<int> s_stamps;
+        const int count = std::max( leaf->NumVobs, 0 );
+        s_stamps.resize( count );
+        for ( int i = 0; i < count; ++i ) s_stamps[i] = leaf->Vobs[i]->LastRay;
+        const int vobsNearRays = s_vobsNearRays;
+        s_ours.Count = 0;
+        CollectLeafVobs( *leaf, s_ours, *box );
+        const int ourVobsNearRays = s_vobsNearRays;
+        s_vobsNearRays = vobsNearRays;
+        for ( int i = 0; i < count; ++i ) leaf->Vobs[i]->LastRay = s_stamps[i];
+
+        const int first = found->Count;
+        s_collectLeafVobs( leaf, found, box, flags );
+        const int added = found->Count - first;
+        const bool same = added == s_ours.Count && ourVobsNearRays == s_vobsNearRays
+            && ( added == 0 || memcmp( found->Items + first, s_ours.Items, added * sizeof( void* ) ) == 0 );
+        Count( s_leafVobsTally, same ? Match::Exact : Match::Different, [&] {
+            return std::format( "leaf {} with {} vobs, flags 0x{:X}, box {} to {}, engine: {} vobs, ours: {} vobs",
+                static_cast<const void*>( leaf ), count, flags, Text( box->Min ), Text( box->Max ), added, s_ours.Count );
+        } );
+    }
+
+    void __fastcall HookedCollectLeafVobs( const BspLeaf* leaf, PointerArray* found, const RayBox* box, int flags ) {
+        if ( flags & kRayTestHelpers ) return s_collectLeafVobs( leaf, found, box, flags );
+        if ( Proby::V[kSwitchVerify] ) return VerifyCollectLeafVobs( leaf, found, box, flags );
+        if ( Proby::V[kSwitchLeafVobs] ) return CollectLeafVobs( *leaf, *found, *box );
+        s_collectLeafVobs( leaf, found, box, flags );
+    }
+
     template<class Function>
     void Attach( Function* original, Function hook, const char* name, std::string_view prologue ) {
         const auto* code = reinterpret_cast<const unsigned char*>( *original );
@@ -352,5 +449,6 @@ namespace {
 void EngineSSE::Hook() {
 #if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER) && !defined(BUILD_SPACER_NET)
     Attach( &s_meshTraceRay, &HookedMeshTraceRay, "zCProgMeshProto::TraceRay", "\x83\xEC\x20\x8B\x54\x24\x30\x53\x8B\xD9"sv );
+    Attach( &s_collectLeafVobs, &HookedCollectLeafVobs, "zCBspLeaf::TraceRayCollectVobs", "\x83\xEC\x08\x53\x55\x8B\xE9\x8B\x45\x34"sv );
 #endif
 }
