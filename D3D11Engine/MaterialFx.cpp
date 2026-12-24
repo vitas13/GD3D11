@@ -18,6 +18,7 @@ namespace {
     bool g_OverflowLogged = false;
     bool g_HasEnvObjects = false;
     std::unordered_set<zCMaterial*> g_ItemMaterials;   // AddItemMaterial
+    std::array<std::atomic<uint32_t>, 256> g_ItemFilter = {};
 
     // Lock order: g_Mutex before g_BorderMutex
     std::mutex g_BorderMutex;
@@ -26,7 +27,26 @@ namespace {
     std::vector<uint32_t> g_WorldWaveSources;
     uint32_t g_WorldWaveSourcesVersion = 0;
 
+    uint32_t ItemFilterBit( const zCMaterial* mat ) {
+        return static_cast<uint32_t>( reinterpret_cast<uintptr_t>( mat ) >> 4 ) * 2654435761u >> 19;
+    }
+
+    void RefreshItemFilter() {
+        std::array<uint32_t, std::tuple_size_v<decltype( g_ItemFilter )>> words = {};
+        for ( const zCMaterial* mat : g_ItemMaterials ) {
+            const uint32_t bit = ItemFilterBit( mat );
+            words[bit / 32] |= 1u << ( bit % 32 );
+        }
+        for ( size_t i = 0; i < words.size(); ++i ) g_ItemFilter[i].store( words[i], std::memory_order_release );
+    }
+
+    bool MayBeItemMaterial( const zCMaterial* mat ) {
+        const uint32_t bit = ItemFilterBit( mat );
+        return ( g_ItemFilter[bit / 32].load( std::memory_order_acquire ) >> ( bit % 32 ) & 1u ) != 0;
+    }
+
     bool IsItemMaterial( zCMaterial* mat ) {
+        if ( Proby::V[5] && !MayBeItemMaterial( mat ) ) return false;
         std::lock_guard lock( g_Mutex );
         return g_ItemMaterials.contains( mat );
     }
@@ -89,7 +109,7 @@ float MaterialFx::GetEnvStrength( zCMaterial* mat ) {
 void MaterialFx::AddItemMaterial( zCMaterial* mat ) {
     if ( !mat ) return;
     std::lock_guard lock( g_Mutex );
-    g_ItemMaterials.insert( mat );
+    if ( g_ItemMaterials.insert( mat ).second ) RefreshItemFilter();
 }
 
 float MaterialFx::GetItemEnvFactor( zCMaterial* mat ) {
