@@ -62,6 +62,13 @@ struct RndCullContext {
     /** Static VOBs collected like DynamicallyAddedVobs (the GPU scene's CPU-path list), or null. */
     const std::vector<VobInfo*>* extraVobs = nullptr;
 
+    struct LightLeaf {
+        struct BspInfo* Base;
+        float DistSq;
+        DirectX::ContainmentType Clip;
+    };
+    std::vector<LightLeaf>* deferredLightLeaves = nullptr;
+
     struct
     {
         float OutdoorVobs;
@@ -93,6 +100,7 @@ struct RndCullContext {
         bool SkipVobFrustumCull;
         // D3D12 GPU scene: the leaves' static VOB lists are drawn from a GPU table, so skip them here.
         bool SkipStaticVobs;
+        bool SkipListedVobs;
         bool CollectIndoorVobs;
         bool CollectMobs;
         bool CollectLights;
@@ -903,6 +911,11 @@ public:
 
     void CollectVisibleVobs( const RndCullContext& ctx );
 
+    void StartCameraCollection();
+    void WaitForCameraCollection();
+    bool TakeCameraRanges( std::vector<MeshDrawRange>& ranges );
+    uint32_t VobReaderJoins = 0;
+
     /** Collects visible sections from the current camera perspective. */
     void CollectVisibleSections( std::vector<WorldMeshSectionInfo*>& sections,
         const Frustum* queryFrustum = nullptr,
@@ -1288,6 +1301,12 @@ private:
 
     /** Container members, see GothicAPIState.h */
     std::unique_ptr<GothicAPIState> State;
+
+    bool MatchesCameraCollection();
+    bool TakeCameraVobs( class LegacyRenderQueueProxy& queue, const RndCullContext& ctx, const zCVob* focusVob );
+    void CollectLeafLights( const RndCullContext& ctx, const std::vector<RndCullContext::LightLeaf>& leaves );
+    void RunCameraVobJob();
+    void RunCameraRangeJob();
     uint32_t WorldGeneration = 1;   // GetWorldGeneration
     std::string LoadedVegetationFile; // .veg the current VegetationBoxes came from, empty after ResetVegetation
 

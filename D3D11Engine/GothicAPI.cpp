@@ -69,6 +69,7 @@
 #include "D3D11PipelineStateCache.h"
 #include "MeshManager.h"
 #include "SharedVisualRegistry.h"
+#include "HookExceptionFilter.h"
 #include "MaterialFx.h"
 #include "MaterialLayers.h"
 #include "AsyncVisualExtractor.h"
@@ -5222,6 +5223,240 @@ ZenGinVobToggleScope::~ZenGinVobToggleScope() {
 }
 
 /** Collects vobs using gothics BSP-Tree */
+namespace {
+    struct CameraCollection {
+        RndCullContext Context;
+        XMFLOAT4X4 View = {};
+        XMFLOAT4X4 Projection = {};
+        XMFLOAT4X4 WorldToClip = {};
+        zCVob* CameraVob = nullptr;
+        const zCVob* FocusVob = nullptr;
+        bool SolvePortals = false;
+        bool FarField = false;
+        uint32_t ReaderJoins = 0;
+
+        std::vector<VobInfo*> Vobs;
+        std::vector<VobLightInfo*> Lights;
+        std::vector<SkeletalVobInfo*> Mobs;
+        std::vector<TransparencyVobInfo> Transparent;
+        std::vector<RndCullContext::LightLeaf> LightLeaves;
+        std::vector<MeshDrawRange> Ranges;
+
+        std::future<void> VobJob;
+        std::future<void> RangeJob;
+        bool VobsPending = false;
+        bool RangesPending = false;
+        bool RangesValid = false;
+        bool VobsValid = false;
+        int Failures = 0;
+    };
+
+    CameraCollection& Camera() {
+        static CameraCollection* collection = new CameraCollection;
+        return *collection;
+    }
+
+    void FillCameraContext( RndCullContext& ctx, const GothicRendererSettings& settings ) {
+        ctx.stage = RenderStage::STAGE_DRAW_WORLD;
+        ctx.drawDistances.OutdoorVobs = settings.OutdoorVobDrawRadius;
+        ctx.drawDistances.OutdoorVobsSmall = settings.OutdoorSmallVobDrawRadius;
+        ctx.drawDistances.IndoorVobs = settings.IndoorVobDrawRadius;
+        ctx.drawDistances.VisualFX = settings.VisualFXDrawRadius;
+        ctx.drawDistancesSq.OutdoorVobs = ctx.drawDistances.OutdoorVobs * ctx.drawDistances.OutdoorVobs;
+        ctx.drawDistancesSq.OutdoorVobsSmall = ctx.drawDistances.OutdoorVobsSmall * ctx.drawDistances.OutdoorVobsSmall;
+        ctx.drawDistancesSq.IndoorVobs = ctx.drawDistances.IndoorVobs * ctx.drawDistances.IndoorVobs;
+        ctx.drawDistancesSq.VisualFX = ctx.drawDistances.VisualFX * ctx.drawDistances.VisualFX;
+        ctx.drawFlags.DrawVOBs = settings.DrawVOBs;
+        ctx.drawFlags.DrawMobs = settings.DrawMobs;
+        ctx.drawFlags.EnableDynamicLighting = settings.EnableDynamicLighting;
+        ctx.drawFlags.EnableOcclusionCulling = settings.EnableOcclusionCulling;
+        ctx.drawFlags.CullVobs = settings.DebugSettings.Culling.CullVobs;
+        ctx.drawFlags.CollectIndoorVobs = true;
+        ctx.drawFlags.CollectMobs = true;
+        ctx.drawFlags.CollectLights = true;
+        constexpr float kKeepCloseLightsRange = 1500.0f;
+        ctx.keepLightsWithinRange = kKeepCloseLightsRange;
+    }
+
+    void AddMainViewInstance( VobInfo* it, const zCVob* playerFocusVob, bool farFieldActive ) {
+        if ( !it->VisualInfo->GetIsReady() ) return;
+
+        VobInstanceInfo vii = {};
+        PackAffine3x4( vii.world, it->WorldMatrix );
+        PackAffine3x4( vii.prevWorld, it->HasValidPrevMatrix ? it->PrevWorldMatrix : it->WorldMatrix );
+        ApplyWaterBob( vii, *it );
+        vii.color = StaticLightFarField::ComposeInstanceColor( it->GroundColor, it->FarFieldColor, farFieldActive );
+        vii.GP_Slot |= playerFocusVob == it->Vob ? 1 << 31 : 0;
+        vii.GP_Slot |= it->Vob->GetFlags().StaticVob ? 1u << 30 : 0;
+        vii.GP_Slot |= GpSlotEngineLightBits( it->EngineLight ) | ( DWORD( it->ItemEnv ) << kGpSlotItemEnvShift );
+
+        const zTAnimationMode aniMode = it->Vob->GetVisualAniMode();
+        if ( aniMode != zVISUAL_ANIMODE_NONE ) {
+            vii.canBeAffectedByPlayer = (!it->Vob->GetDynColl() ? 1.0f : 0.0f);
+            GothicAPI::ProcessVobAnimation( it->Vob, aniMode, vii );
+        }
+        reinterpret_cast<MeshVisualInfo*>( it->VisualInfo )->AddInstance( vii, it->Vob );
+    }
+
+    void DropMainViewInstances() {
+        MeshVisualInfo::ResetActiveVisuals();
+        for ( auto const& [_, visual] : Engine::GAPI->GetStaticMeshVisuals() ) visual->StartNewFrame();
+    }
+
+    const zCVob* HighlightedFocusVob() {
+        return oCGame::GetHighlightInteractFocus() && oCGame::GetPlayer() ? oCGame::GetPlayer()->GetFocusVob() : nullptr;
+    }
+
+    template<void ( GothicAPI::*Job )()>
+    bool RunGuarded( GothicAPI* api ) {
+        __try {
+            ( api->*Job )();
+            return true;
+        } __except ( ExpFilter( GetExceptionInformation(), GetExceptionCode() ) ) {
+            return false;
+        }
+    }
+}
+
+void GothicAPI::WaitForCameraCollection() {
+    CameraCollection& c = Camera();
+    if ( c.VobJob.valid() ) c.VobJob.wait();
+    if ( c.RangeJob.valid() ) c.RangeJob.wait();
+}
+
+void GothicAPI::StartCameraCollection() {
+    CameraCollection& c = Camera();
+    WaitForCameraCollection();
+    if ( c.VobsPending ) DropMainViewInstances();
+    c.VobsPending = c.RangesPending = false;
+
+    const GothicRendererSettings& settings = RendererState.RendererSettings;
+    constexpr int kMaxFailures = 5;
+    if ( Proby::V[20] == 0 || c.Failures > kMaxFailures || CameraReplacementPtr || !IsBspMirrorBuilt() || !settings.DrawVOBs || settings.SortRenderQueue
+        || settings.EnableOcclusionCulling || settings.FixViewFrustum || settings.ForceFOV
+        || settings.RendererMode != GothicRendererSettings::E_RendererMode::RM_Deferred ) return;
+    zCCamera* camera = GetSceneCamera();
+    if ( !camera ) return;
+
+    ZoneScopedN( "CameraCollection::Start" );
+    camera->Activate();
+    c.View = camera->trafoView;
+    c.Projection = camera->trafoProjection;
+    const XMMATRIX view = XMMatrixTranspose( XMLoadFloat4x4( &c.View ) );
+    const XMMATRIX projection = XMLoadFloat4x4( &c.Projection );
+    c.Context = RndCullContext();
+    FillCameraContext( c.Context, settings );
+    c.Context.frustum.BuildPerspective( view, projection );
+    c.Context.cameraPosition = GetCameraPosition();
+    c.Context.drawFlags.SkipListedVobs = true;
+    c.Context.deferredLightLeaves = &c.LightLeaves;
+    XMStoreFloat4x4( &c.WorldToClip, XMMatrixMultiply( view, projection ) );
+    oCGame* game = oCGame::GetGame();
+    c.CameraVob = game ? game->_zCSession_camVob : nullptr;
+    c.SolvePortals = State->PortalCuller.IsActive();
+    c.FocusVob = HighlightedFocusVob();
+    c.FarField = GetStaticLightFarField().IsActive();
+    c.ReaderJoins = VobReaderJoins;
+
+    c.Vobs.clear();
+    c.Lights.clear();
+    c.Mobs.clear();
+    c.Transparent.clear();
+    c.LightLeaves.clear();
+    c.Ranges.clear();
+    c.RangesValid = false;
+    c.VobsPending = c.RangesPending = true;
+
+    EngineLifetime::OpenReaders();
+    c.VobJob = Engine::RenderingThreadPool->enqueue( []( const std::stop_token&, GothicAPI* api ) {
+        Camera().VobsValid = RunGuarded<&GothicAPI::RunCameraVobJob>( api );
+    }, this ).future;
+    c.RangeJob = Engine::RenderingThreadPool->enqueue( []( const std::stop_token&, GothicAPI* api ) {
+        CameraCollection& c = Camera();
+        c.RangesValid = RunGuarded<&GothicAPI::RunCameraRangeJob>( api ) && c.RangesValid;
+    }, this ).future;
+}
+
+void GothicAPI::RunCameraVobJob() {
+    ZoneScopedN( "CameraCollection::Vobs" );
+    CameraCollection& c = Camera();
+    LegacyRenderQueueProxy queue( c.Vobs, c.Lights, c.Mobs );
+    c.Context.queue = &queue;
+    if ( c.SolvePortals ) {
+        ZoneScopedN( "CVV: portal solve" );
+        State->PortalCuller.Solve( XMLoadFloat4x4( &c.WorldToClip ), c.Context.cameraPosition, c.CameraVob );
+        c.Context.portalCuller = &State->PortalCuller;
+    }
+    CollectVisibleVobs( c.Context );
+    c.Transparent = std::move( queue.transparent );
+    for ( VobInfo* vob : c.Vobs ) AddMainViewInstance( vob, c.FocusVob, c.FarField );
+}
+
+void GothicAPI::RunCameraRangeJob() {
+    ZoneScopedN( "CameraCollection::Ranges" );
+    CameraCollection& c = Camera();
+    c.RangesValid = CollectVisibleMeshRanges( c.Context.frustum, true, c.Ranges );
+}
+
+bool GothicAPI::MatchesCameraCollection() {
+    const CameraCollection& c = Camera();
+    zCCamera* camera = GetSceneCamera();
+    if ( !camera || CameraReplacementPtr ) return false;
+    const XMFLOAT3 position = GetCameraPosition();
+    return memcmp( &camera->trafoView, &c.View, sizeof( c.View ) ) == 0
+        && memcmp( &camera->trafoProjection, &c.Projection, sizeof( c.Projection ) ) == 0
+        && memcmp( &position, &c.Context.cameraPosition, sizeof( position ) ) == 0;
+}
+
+bool GothicAPI::TakeCameraRanges( std::vector<MeshDrawRange>& ranges ) {
+    CameraCollection& c = Camera();
+    if ( !c.RangesPending ) return false;
+    {
+        ZoneScopedN( "CameraCollection::WaitRanges" );
+        c.RangeJob.wait();
+    }
+    c.RangesPending = false;
+    if ( !c.RangesValid || !MatchesCameraCollection() ) return false;
+    ranges.swap( c.Ranges );
+    return true;
+}
+
+bool GothicAPI::TakeCameraVobs( LegacyRenderQueueProxy& queue, const RndCullContext& ctx, const zCVob* focusVob ) {
+    CameraCollection& c = Camera();
+    if ( !c.VobsPending ) return false;
+    {
+        ZoneScopedN( "CameraCollection::WaitVobs" );
+        c.VobJob.wait();
+    }
+    c.VobsPending = false;
+    c.Failures += !c.VobsValid;
+    if ( !c.VobsValid || c.ReaderJoins != VobReaderJoins || focusVob != c.FocusVob || !MatchesCameraCollection() ) {
+        ZoneScopedN( "CameraCollection::Fallback" );
+        DropMainViewInstances();
+        return false;
+    }
+
+    queue.vobs.insert( queue.vobs.end(), c.Vobs.begin(), c.Vobs.end() );
+    queue.skeltalVobs.insert( queue.skeltalVobs.end(), c.Mobs.begin(), c.Mobs.end() );
+    queue.transparent.insert( queue.transparent.end(), c.Transparent.begin(), c.Transparent.end() );
+
+    RndCullContext listed = ctx;
+    listed.queue = &queue;
+    listed.portalCuller = c.Context.portalCuller;
+    listed.drawFlags.SkipStaticVobs = true;
+    listed.drawFlags.CollectMobs = false;
+    listed.drawFlags.CollectLights = false;
+    CollectVisibleVobs( listed );
+
+    RndCullContext lights = ctx;
+    lights.queue = &queue;
+    lights.portalCuller = c.Context.portalCuller;
+    lights.drawFlags.DrawVOBs = false;
+    lights.drawFlags.CollectMobs = false;
+    CollectLeafLights( lights, c.LightLeaves );
+    return true;
+}
+
 void GothicAPI::CollectVisibleVobs( 
     std::vector<VobInfo*>& vobs,
     std::vector<VobLightInfo*>& lights, 
@@ -5290,20 +5525,23 @@ void GothicAPI::CollectVisibleVobs(
     ctx.drawFlags.CollectIndoorVobs = true;
     ctx.drawFlags.CollectMobs = true;
     ctx.drawFlags.CollectLights = true;
+    const bool reusable = ( collectFlags & COLLECT_MUTATE ) && !skipVobFrustumCull && !skipStaticVobs && !extraVobs && haveCameraMatrices;
     // ~15m: a torch or campfire the player stands next to stays lit when he turns around.
     constexpr float kKeepCloseLightsRange = 1500.0f;
     ctx.keepLightsWithinRange = kKeepCloseLightsRange;
 
     // This overload is the main camera pass of both backends, and the only place portal culling
     // applies: shadow passes need casters from rooms the player cannot see into.
-    if ( haveCameraMatrices && State->PortalCuller.IsActive() ) {
+    const bool prepared = reusable && TakeCameraVobs( renderQueue, ctx, HighlightedFocusVob() );
+    const size_t firstNewVob = prepared ? Camera().Vobs.size() : 0;
+    if ( !prepared && haveCameraMatrices && State->PortalCuller.IsActive() ) {
         ZoneScopedN( "CVV: portal solve" )
         oCGame* game = oCGame::GetGame();
         State->PortalCuller.Solve( worldToClip, ctx.cameraPosition, game ? game->_zCSession_camVob : nullptr );
         ctx.portalCuller = &State->PortalCuller;
     }
 
-    CollectVisibleVobs( ctx );
+    if ( !prepared ) CollectVisibleVobs( ctx );
 
     if ( RendererState.RendererSettings.SortRenderQueue ) {
         struct SortableVob {
@@ -5351,7 +5589,10 @@ void GothicAPI::CollectVisibleVobs(
         const zCVob* playerFocusVob = interactiveFocusEnabled && oCGame::GetPlayer() ? oCGame::GetPlayer()->GetFocusVob() : nullptr;
         const bool farFieldActive = GetStaticLightFarField().IsActive();
 
-        for ( auto it : renderQueue.vobs ) {
+        for ( size_t i = 0; prepared && i + firstNewVob < renderQueue.vobs.size(); ++i )
+            AddMainViewInstance( renderQueue.vobs[firstNewVob + i], playerFocusVob, farFieldActive );
+
+        if ( !prepared ) for ( auto it : renderQueue.vobs ) {
             // Still being filled in on a worker thread (GothicAPI::OnAddVob's async
             // Extract3DSMeshFromVisual2Async) - don't add an instance for it yet. DrawVOBsInstanced
             // gates solely on Instances.empty(), so a not-ready visual pushed here would get iterated
@@ -8475,6 +8716,10 @@ static void CollectLeafVobs(
 
     if ( collectLights
             && ctx.drawFlags.EnableDynamicLighting && leafDistSq < visualFXDrawRadiusSq ) {
+        if ( ctx.deferredLightLeaves ) {
+            ctx.deferredLightLeaves->push_back( { base, leafDistSq, clipResult } );
+            return;
+        }
 
         // Add dynamic lights.
         // A light is registered in every leaf its range touches, so this body runs many times per
@@ -8599,6 +8844,13 @@ static void CollectLeafVobs(
             ctx.queue->PushLightVob( vi );
         }
     }
+}
+
+void GothicAPI::CollectLeafLights( const RndCullContext& ctx, const std::vector<RndCullContext::LightLeaf>& leaves ) {
+    ZoneScopedN( "CameraCollection::Lights" );
+    static thread_local BspTreeVobVisitor visitor{};
+    for ( const RndCullContext::LightLeaf& leaf : leaves ) CollectLeafVobs( leaf.Base, leaf.DistSq, ctx, leaf.Clip, &visitor );
+    visitor.ClearForReuse();
 }
 
 static void CollectVisibleVobsHelper( BspInfo* base,
@@ -8947,7 +9199,7 @@ void GothicAPI::CollectVisibleVobs( const RndCullContext& ctx ) {
             ctx.queue->PushStaticVob( it );
         }
     };
-    if ( RendererState.RendererSettings.DrawVOBs ) {
+    if ( RendererState.RendererSettings.DrawVOBs && !ctx.drawFlags.SkipListedVobs ) {
         for ( VobInfo* it : DynamicallyAddedVobs ) collectListed( it );
         if ( ctx.extraVobs ) for ( VobInfo* it : *ctx.extraVobs ) collectListed( it );
     }

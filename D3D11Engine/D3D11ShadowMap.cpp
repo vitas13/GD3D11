@@ -251,7 +251,7 @@ D3D11ShadowMap::D3D11ShadowMap() {
 }
 
 D3D11ShadowMap::~D3D11ShadowMap() {
-    WaitShadowCullingComplete();
+    JoinCascadeJobs();
 }
 
 bool D3D11ShadowMap::ShouldUseAtlas() const {
@@ -370,15 +370,20 @@ void D3D11ShadowMap::EnsureShadowMapBackend( int size ) {
     }
 }
 
-void D3D11ShadowMap::WaitShadowCullingComplete()
-{
-    ZoneScopedN( "WaitShadowCullingComplete" );
+void D3D11ShadowMap::JoinCascadeJobs() {
     std::lock_guard<LockableBase( std::mutex )> lock( m_CullingJobsMutex );
     for ( auto& job : m_ShadowCullingJobs ) {
         if ( job.valid() ) {
             job.wait();
         }
     }
+}
+
+void D3D11ShadowMap::WaitShadowCullingComplete()
+{
+    ZoneScopedN( "WaitShadowCullingComplete" );
+    JoinCascadeJobs();
+    Engine::GAPI->WaitForCameraCollection();
     // Nothing reads our vob containers any more (see EngineLifetime's reader gate).
     EngineLifetime::CloseReaders();
 }
@@ -450,7 +455,7 @@ void D3D11ShadowMap::BindSamplerToCS( ID3D11DeviceContext1* context, UINT slot )
 XRESULT D3D11ShadowMap::PrepareRender()
 {
     ZoneScopedN("D3D11ShadowMap::PrepareRender");
-    WaitShadowCullingComplete();
+    JoinCascadeJobs();
     // Check if shadowmap resources need to be recreated due to setting changes
     {
         auto& settings = Engine::GAPI->GetRendererState().RendererSettings;

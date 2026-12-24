@@ -201,6 +201,8 @@ public:
     void WaitShadowCullingComplete();
 
 private:
+    void JoinCascadeJobs();
+
     // Per-cascade size cap for the multi-cascade atlas, which packs all cascades into one
     // (2*S) x (1.5*S) texture. 2048 keeps the biggest atlas at 4096x3072.
     static const int MAX_ATLAS_CASCADE_SIZE = 2048;

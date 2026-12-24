@@ -4212,6 +4212,7 @@ XRESULT D3D11GraphicsEngine::OnStartWorldRendering() {
     rendererState.RasterizerState.FrontCounterClockwise = false;
     rendererState.RasterizerState.SetDirty();
 
+    Engine::GAPI->StartCameraCollection();
     if ( rendererState.RendererSettings.EnableShadows ) {
         ShadowMaps->PrepareRender();
     }
@@ -5572,7 +5573,8 @@ XRESULT D3D11GraphicsEngine::DrawWorldMesh( bool noTextures ) {
                 XMMatrixTranspose( XMLoadFloat4x4( &camView ) ),
                 XMLoadFloat4x4( &camProj ) );
         }
-        Engine::GAPI->CollectVisibleMeshRanges( mainFrustum, true, m_FrameGeometryCache.visibleMeshRanges );
+        if ( !Engine::GAPI->TakeCameraRanges( m_FrameGeometryCache.visibleMeshRanges ) )
+            Engine::GAPI->CollectVisibleMeshRanges( mainFrustum, true, m_FrameGeometryCache.visibleMeshRanges );
 
         m_FrameGeometryCache.worldMeshBuilt = true;
     }
@@ -10116,6 +10118,7 @@ XRESULT D3D11GraphicsEngine::OnVobRemovedFromWorld( zCVob* vob ) {
 
 void D3D11GraphicsEngine::WaitForVobReaders() {
     ZoneScopedN( "WaitForVobReaders" );
+    ++Engine::GAPI->VobReaderJoins;
     // ThreadedShadowCulling: the cascade cull jobs walk the leaf lists until DrawWorldShadow joins them.
     if ( ShadowMaps ) ShadowMaps->WaitShadowCullingComplete();
 }
