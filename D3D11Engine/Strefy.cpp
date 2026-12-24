@@ -51,6 +51,7 @@ namespace Strefy {
         struct Sample {
             unsigned long long At;
             unsigned Instruction;
+            int Script;
             unsigned Words[1024];
             unsigned Count;
         };
@@ -251,7 +252,7 @@ namespace Strefy {
             const unsigned count = std::min( g_SampleCount.load(), kMaxSamples );
             for ( unsigned i = 0; i < count; ++i ) {
                 const Sample& sample = g_Samples[i];
-                std::string line = std::format( "P\t{:.1f}\t{}", ( sample.At - frameStart ) / perMs, Where( sample.Instruction ) );
+                std::string line = std::format( "P\t{:.1f}\t{}\t{}", ( sample.At - frameStart ) / perMs, sample.Script, Where( sample.Instruction ) );
                 int shown = 0;
                 for ( unsigned word = 0; word < sample.Count && shown < 40; ++word ) {
                     if ( !ModuleOf( sample.Words[word] ) || !FollowsCall( sample.Words[word] ) ) continue;
@@ -268,8 +269,10 @@ namespace Strefy {
             Sample& sample = g_Samples[index];
             CONTEXT context{};
             context.ContextFlags = CONTEXT_CONTROL;
+            const auto* scriptCode = reinterpret_cast<const int*>( 0xAB40C0 + 0x48 );
             if ( SuspendThread( g_MainHandle ) == static_cast<DWORD>( -1 ) ) return;
             const bool known = GetThreadContext( g_MainHandle, &context ) != 0;
+            sample.Script = scriptCode[1] - scriptCode[0];
             sample.Count = 0;
             if ( known && context.Esp < g_MainStackTop ) {
                 sample.Count = std::min<unsigned>( ( g_MainStackTop - context.Esp ) / 4, std::size( sample.Words ) );
@@ -533,7 +536,7 @@ namespace Strefy {
 }
 
 namespace Proby {
-    int V[Count] = { 0, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 2, 1 };
+    int V[Count] = { 0, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 2, 1, 1, 1 };
 
     void Load() {
         std::ifstream file( "system\\GD3D11\\watki.txt" );
