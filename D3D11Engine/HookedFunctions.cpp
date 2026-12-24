@@ -1,4 +1,5 @@
 #include "WaterSwim.h"
+#include "EngineSSE.h"
 #include "SnowTracks.h"
 #include "pch.h"
 #include "HookedFunctions.h"
@@ -57,6 +58,7 @@ void HookedFunctionInfo::InitHooks() {
     zCMaterial::Hook();
     zCBspNode::Hook();
     WaterSwim::Hook();
+    EngineSSE::Hook();
     SnowTracks::HookStepSounds();
     zCPathSearch::Hook();
     zFILE::Hook();
