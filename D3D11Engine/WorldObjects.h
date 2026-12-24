@@ -370,6 +370,32 @@ struct MeshVisualInfo : public BaseVisualInfo {
         InstanceVobs.clear();
     }
 
+    void AddInstance( const VobInstanceInfo& instance, const zCVob* vob ) {
+        if ( !Listed.Value ) {
+            Listed.Value = true;
+            ActiveVisuals.push_back( this );
+        }
+        Instances.push_back( instance );
+        InstanceVobs.push_back( vob );
+    }
+
+    static void ResetActiveVisuals() {
+        for ( MeshVisualInfo* visual : ActiveVisuals ) {
+            visual->StartNewFrame();
+            visual->Listed.Value = false;
+        }
+        ActiveVisuals.clear();
+    }
+
+    struct ListedFlag {
+        bool Value = false;
+        ListedFlag() = default;
+        ListedFlag( ListedFlag&& ) noexcept {}
+        ListedFlag& operator=( ListedFlag&& ) noexcept { return *this; }
+    };
+    ListedFlag Listed;
+    static std::vector<MeshVisualInfo*> ActiveVisuals;
+
     std::map<MeshKey, std::vector<MeshInfo*>, cmpMeshKey> MeshesByTexture;
 
     // Vector of the MeshesByTexture-Map for faster access, since map iterations aren't Cache friendly

@@ -1067,6 +1067,13 @@ namespace AutomationInput {
         return skip;
     }
 
+    static decltype(&GetFocus) g_OrigGetFocus = GetFocus;
+
+    static HWND WINAPI HookedGetFocus() {
+        const HWND window = Engine::GAPI ? Engine::GAPI->GetOutputWindow() : nullptr;
+        return window && GetWindowThreadProcessId( window, nullptr ) == GetCurrentThreadId() ? window : g_OrigGetFocus();
+    }
+
     static decltype(&CreateFileMappingA) g_OrigCreateFileMappingA = CreateFileMappingA;
 
     /** Gothic's WinMain exits with code 1 when its "Lock_<game>" mapping already exists (another Gothic runs, any folder).
@@ -1091,6 +1098,7 @@ namespace AutomationInput {
         std::string upper = GetCommandLineA();
         for ( auto& c : upper ) c = static_cast<char>(toupper( static_cast<unsigned char>(c) ));
         if ( upper.find( "-GAUTOMATIONFG" ) == std::string::npos ) {
+            DetourAttachTyped( &g_OrigGetFocus, HookedGetFocus );
             g_ActivationBlock = SetWindowsHookExA( WH_CBT, ActivationBlockProc, nullptr, GetCurrentThreadId() );
             if ( !g_ActivationBlock ) Logging::Err( "Automation: activation block failed ({})", GetLastError() );
         } else {

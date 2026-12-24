@@ -20,7 +20,10 @@
 #include "ImGuiShim.h"
 #include "RHI/GpuDebug.h"
 
+std::vector<MeshVisualInfo*> MeshVisualInfo::ActiveVisuals;
+
 MeshVisualInfo::~MeshVisualInfo() {
+    if ( Listed.Value ) std::erase( ActiveVisuals, this );
     // Backends that cache this pointer (D3D12's VOB arena retry list) must drop it before anything below
     // or in the base class frees what they would read through it.
     EngineLifetime::Notify( EngineLifetime::Kind::MeshVisualInfo, EngineLifetime::Event::Destroyed, this );

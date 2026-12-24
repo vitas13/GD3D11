@@ -5376,8 +5376,7 @@ void GothicAPI::CollectVisibleVobs(
                 ProcessVobAnimation( it->Vob, aniMode, vii );
             }
             MeshVisualInfo* mvi = reinterpret_cast<MeshVisualInfo*>(it->VisualInfo);
-            mvi->Instances.push_back( vii );
-            mvi->InstanceVobs.push_back( it->Vob );
+            mvi->AddInstance( vii, it->Vob );
         }
 
         if ( renderQueue.transparent.size() ) {

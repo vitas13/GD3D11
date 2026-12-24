@@ -6642,6 +6642,28 @@ void D3D11GraphicsEngine::ShadowPass_DrawWorldMesh( const std::vector<WorldMeshS
 }
 
 /** Draws everything around the given position */
+namespace {
+    void ClearStaticInstances() {
+        ZoneScopedN( "ClearStaticInstances" );
+        if ( Proby::V[1] ) {
+            MeshVisualInfo::ResetActiveVisuals();
+            return;
+        }
+        for ( auto const& [_, visual] : Engine::GAPI->GetStaticMeshVisuals() ) visual->StartNewFrame();
+    }
+
+    void CollectActiveVisuals( std::vector<MeshVisualInfo*>& out ) {
+        ZoneScopedN( "CollectActiveVisuals" );
+        if ( Proby::V[1] ) {
+            for ( MeshVisualInfo* visual : MeshVisualInfo::ActiveVisuals )
+                if ( !visual->Instances.empty() ) out.push_back( visual );
+            return;
+        }
+        for ( auto const& [_, visual] : Engine::GAPI->GetStaticMeshVisuals() )
+            if ( !visual->Instances.empty() ) out.push_back( visual );
+    }
+}
+
 void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR position,
     float sectionRange,
     const RenderShadowmapsParams& params ) {
@@ -6794,9 +6816,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
         }
 
         // clear any residue of main render pass
-        for ( auto const& staticMeshVisual : Engine::GAPI->GetStaticMeshVisuals() ) {
-            staticMeshVisual.second->StartNewFrame();
-        }
+        ClearStaticInstances();
 
         for ( auto& it : vobs ) {
             // Still being filled in on a worker thread (GothicAPI::OnAddVob's async
@@ -6819,8 +6839,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
             }
 
             MeshVisualInfo* mvi = reinterpret_cast<MeshVisualInfo*>(it->VisualInfo);
-            mvi->Instances.push_back( vii );
-            mvi->InstanceVobs.push_back( it->Vob );
+            mvi->AddInstance( vii, it->Vob );
         }
 
         TracyD3D11ZoneNX( "Shadows::DrawVOBs" );
@@ -6850,11 +6869,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
 
         std::vector<MeshVisualInfo*> activeVisuals;
         activeVisuals.reserve( 256 ); // Reserve enough memory to avoid allocations
-        for ( auto const& pair : Engine::GAPI->GetStaticMeshVisuals() ) {
-            if ( !pair.second->Instances.empty() ) {
-                activeVisuals.push_back( pair.second );
-            }
-        }
+        CollectActiveVisuals( activeVisuals );
 
         // Morph-mesh casters are deformed per frame, so a cascade holding one can't be frozen by
         // LazyCascadeUpdate. UpdateMorphMeshVisual is frame-idempotent, so running it here too is free.
@@ -7054,9 +7069,7 @@ void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR p
             UnbindWindMetadata();
         }
 
-        for ( auto [_, sm] : Engine::GAPI->GetStaticMeshVisuals() ) {
-            sm->StartNewFrame();
-        }
+        ClearStaticInstances();
     }
 
     if ( renderState.RendererSettings.DrawSkeletalMeshes
@@ -7395,11 +7408,7 @@ XRESULT D3D11GraphicsEngine::DrawVOBsInstanced() {
                 // Build active visuals from Instances populated by CollectVisibleVobs above
                 std::vector<MeshVisualInfo*> activeVisuals;
                 activeVisuals.reserve( 256 );
-                for ( auto const& pair : Engine::GAPI->GetStaticMeshVisuals() ) {
-                    if ( !pair.second->Instances.empty() ) {
-                        activeVisuals.push_back( pair.second );
-                    }
-                }
+                CollectActiveVisuals( activeVisuals );
 
                 if ( renderSettings.AnimateStaticVobs ) {
                     UpdateMorphMeshVisuals( activeVisuals );
