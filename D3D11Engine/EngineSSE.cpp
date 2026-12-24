@@ -332,7 +332,9 @@ namespace {
     const GrowArrayFn s_growPolygonArray = reinterpret_cast<GrowArrayFn>( 0x0053C260 );
 
     using CollectOctreePolygonsFn = void( __fastcall* )( void*, void*, PointerArray*, const OctreeNode* );
-    CollectOctreePolygonsFn s_collectOctreePolygons = reinterpret_cast<CollectOctreePolygonsFn>( 0x0053AFF0 );
+    constexpr unsigned int kCollectOctreePolygons = 0x0053AFF0;
+    constexpr unsigned int kOctreeCalls[] = { 0x00531C2B, 0x00531ED7, 0x0053AFE0 };
+    const CollectOctreePolygonsFn s_collectOctreePolygons = reinterpret_cast<CollectOctreePolygonsFn>( kCollectOctreePolygons );
 
     const float* const s_rayOrigin = reinterpret_cast<const float*>( 0x008D49B4 );
     const float* const s_rayEnd = reinterpret_cast<const float*>( 0x008D4950 );
@@ -605,20 +607,12 @@ namespace {
         s_collectLeafVobs( leaf, found, box, flags );
     }
 
-    bool s_insideEngineOctree = false;
-
-    void RunEngineOctree( void* turbo, PointerArray* found, const OctreeNode* node ) {
-        s_insideEngineOctree = true;
-        s_collectOctreePolygons( turbo, nullptr, found, node );
-        s_insideEngineOctree = false;
-    }
-
     void VerifyCollectOctreePolygons( void* turbo, PointerArray* found, const OctreeNode* node ) {
         static PointerArray s_ours{};
         s_ours.Count = 0;
         CollectOctreePolygons( BoxRay( s_rayOrigin, s_rayEnd ), *node, s_ours );
         const int first = found->Count;
-        RunEngineOctree( turbo, found, node );
+        s_collectOctreePolygons( turbo, nullptr, found, node );
         const int added = found->Count - first;
         const bool same = added == s_ours.Count && ( added == 0 || memcmp( found->Items + first, s_ours.Items, added * sizeof( void* ) ) == 0 );
         Count( s_octreeTally, same ? Match::Exact : Match::Different, [&] {
@@ -628,11 +622,10 @@ namespace {
     }
 
     void __fastcall HookedCollectOctreePolygons( void* turbo, void*, PointerArray* found, const OctreeNode* node ) {
-        if ( s_insideEngineOctree ) return s_collectOctreePolygons( turbo, nullptr, found, node );
         ZoneScopedN( "zCRayTurbo::TraverseTree" );
         if ( Proby::V[kSwitchVerify] ) return VerifyCollectOctreePolygons( turbo, found, node );
         if ( Proby::V[kSwitchOctree] ) return CollectOctreePolygons( BoxRay( s_rayOrigin, s_rayEnd ), *node, *found );
-        RunEngineOctree( turbo, found, node );
+        s_collectOctreePolygons( turbo, nullptr, found, node );
     }
 
     struct ParticleState {
@@ -689,6 +682,16 @@ namespace {
         }
         DetourAttachTyped( original, hook );
     }
+
+    void RedirectCall( unsigned int call, unsigned int target, unsigned int hook, const char* name ) {
+        int offset;
+        memcpy( &offset, reinterpret_cast<const void*>( call + 1 ), sizeof( offset ) );
+        if ( *reinterpret_cast<const unsigned char*>( call ) != 0xE8 || call + 5 + offset != target ) {
+            Logging::Wrn( "EngineSSE: 0x{:08X} does not call {}, it stays as it is", call, name );
+            return;
+        }
+        PatchCall( call, hook );
+    }
 }
 
 #pragma float_control( pop )
@@ -697,7 +700,8 @@ namespace {
 void EngineSSE::Hook() {
 #if defined(BUILD_GOTHIC_2_6_fix) && !defined(BUILD_SPACER) && !defined(BUILD_SPACER_NET)
     Attach( &s_meshTraceRay, &HookedMeshTraceRay, "zCProgMeshProto::TraceRay", "\x83\xEC\x20\x8B\x54\x24\x30\x53\x8B\xD9"sv );
-    Attach( &s_collectOctreePolygons, &HookedCollectOctreePolygons, "zCRayTurbo::TraverseTree", "\x83\xEC\x18\x53\x55\x56\x8B\x74\x24\x28"sv );
+    for ( const unsigned int call : kOctreeCalls )
+        RedirectCall( call, kCollectOctreePolygons, reinterpret_cast<unsigned int>( &HookedCollectOctreePolygons ), "zCRayTurbo::TraverseTree" );
     Attach( &s_collectLeafVobs, &HookedCollectLeafVobs, "zCBspLeaf::TraceRayCollectVobs", "\x83\xEC\x08\x53\x55\x8B\xE9\x8B\x45\x34"sv );
     Attach( &s_updateParticle, &HookedUpdateParticle, "zCParticleFX::UpdateParticle", "\x64\xA1\x00\x00\x00\x00\x6A\xFF\x68\xDE\x63\x80\x00"sv );
 #endif
