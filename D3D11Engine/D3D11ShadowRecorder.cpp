@@ -292,16 +292,16 @@ bool D3D11ShadowRecorder::Prepare( D3D11GraphicsEngine& engine, const Request& r
     f.Parts.clear();
     f.Attachments.clear();
     f.Skeletals = false;
-    if ( request.Skeletals && settings.DrawSkeletalMeshes ) PrepareSkeletals( engine, request.Position );
+    if ( request.Skeletals && settings.DrawSkeletalMeshes ) PrepareSkeletals( engine, request );
     return true;
 }
 
-void D3D11ShadowRecorder::PrepareSkeletals( D3D11GraphicsEngine& engine, const XMFLOAT3& center ) {
+void D3D11ShadowRecorder::PrepareSkeletals( D3D11GraphicsEngine& engine, const Request& request ) {
     ZoneScopedN( "ShadowRecorder::PrepareSkeletals" );
     Frame& f = m_Frame;
     auto& settings = Engine::GAPI->GetRendererState().RendererSettings;
     const bool culling = settings.IsShadowFrustumCullingEnabled();
-    const XMVECTOR position = XMLoadFloat3( &center );
+    const XMVECTOR position = XMLoadFloat3( &request.Position );
     const XMVECTOR radiusSq = XMVectorReplicate( settings.SkeletalMeshDrawRadius * settings.SkeletalMeshDrawRadius );
     const int skeletalCascades = std::clamp( settings.NumShadowCascades, 1, 3 );
     D3D11SkeletalPoseCache& poses = engine.GetSkeletalPoseCache();
@@ -314,7 +314,7 @@ void D3D11ShadowRecorder::PrepareSkeletals( D3D11GraphicsEngine& engine, const X
         const zTBBox3D box = vob->Vob->GetBBox();
         uint32_t mask = 0;
         for ( int i = 0; i < std::min( f.NumCascades, skeletalCascades ); ++i )
-            if ( !culling || f.Frustums[i].Intersects( box ) ) mask |= 1u << i;
+            if ( ( request.UpdatedCascades & ( 1u << i ) ) && ( !culling || f.Frustums[i].Intersects( box ) ) ) mask |= 1u << i;
         if ( !mask ) continue;
 
         zCModel* model = static_cast<zCModel*>( vob->Vob->GetVisual() );

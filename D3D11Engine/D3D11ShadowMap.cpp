@@ -949,8 +949,10 @@ bool D3D11ShadowMap::PrepareRecorder( int numCascades, bool isOutdoor ) {
     request.NumCascades = numCascades;
     request.Position = m_WorldShadowPos;
     request.Skeletals = Proby::V[2] > 1;
-    for ( int i = 0; i < numCascades; ++i )
+    for ( int i = 0; i < numCascades; ++i ) {
         request.Targets[i] = { GetCascadeDSV( static_cast<UINT>( i ) ), GetCascadePixelSize( static_cast<UINT>( i ) ) };
+        if ( m_ShouldUpdateCascade[i] ) request.UpdatedCascades |= 1u << i;
+    }
     return m_Recorder->Prepare( *static_cast<D3D11GraphicsEngine*>( Engine::GraphicsEngine ), request );
 }
 
@@ -1264,6 +1266,7 @@ XRESULT D3D11ShadowMap::DrawWorldShadow( )
 
         if ( m_Recording ) {
             m_context->OMSetRenderTargets( 0, nullptr, nullptr );
+            graphicsEngine->ClearVobInstances();
             Engine::GAPI->ResetWorldTransform();
             Engine::GAPI->GetRendererState().GraphicsState.FF_AlphaRef = 170.0f / 255.0f;
             Proby::V[3] = 0;

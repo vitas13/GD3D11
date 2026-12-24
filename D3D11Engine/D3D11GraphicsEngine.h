@@ -538,6 +538,7 @@ public:
     auto GetLinearSamplerState() -> auto { return LinearSamplerState.Get(); }
 
     D3D11ShadowMap* GetShadowMaps() const { return ShadowMaps.get(); }
+    void ClearVobInstances();
 
     void SetFrameNeedsJitter() { m_FrameNeedsJitter = true; }
 

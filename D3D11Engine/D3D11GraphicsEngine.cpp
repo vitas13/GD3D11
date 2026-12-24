@@ -6664,6 +6664,10 @@ namespace {
     }
 }
 
+void D3D11GraphicsEngine::ClearVobInstances() {
+    ClearStaticInstances();
+}
+
 void XM_CALLCONV D3D11GraphicsEngine::DrawWorldAroundForWorldShadow( FXMVECTOR position,
     float sectionRange,
     const RenderShadowmapsParams& params ) {

@@ -37,6 +37,7 @@ public:
         const std::array<CameraReplacement, MAX_CSM_CASCADES>* Cameras = nullptr;
         std::array<Target, MAX_CSM_CASCADES> Targets = {};
         int NumCascades = 0;
+        uint32_t UpdatedCascades = 0;
         XMFLOAT3 Position = {};
         bool Skeletals = false;
     };
@@ -210,7 +211,7 @@ private:
 
     bool CreateStates( float slopeBias );
     bool PrepareShaders( D3D11GraphicsEngine& engine );
-    void PrepareSkeletals( D3D11GraphicsEngine& engine, const XMFLOAT3& position );
+    void PrepareSkeletals( D3D11GraphicsEngine& engine, const Request& request );
     void AddAttachments( SkeletalVobInfo* vob, SkeletalCaster& caster, std::span<const XMFLOAT4X4> bones, FXMMATRIX world );
 
     void RecordCascade( int index, const std::vector<VobInfo*>& casters );
