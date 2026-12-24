@@ -726,7 +726,7 @@ XRESULT D3D11ShadowMap::PrepareRender()
     if ( settings.ThreadedShadowCulling || m_Recording ) {
         std::lock_guard<LockableBase( std::mutex )> lock( m_CullingJobsMutex );
         m_ShadowCullingJobs.clear();
-        ThreadPool& pool = m_Recording ? *m_RecorderPool : *Engine::WorkerThreadPool;
+        ThreadPool& pool = m_Recording ? *Engine::RenderingThreadPool : *Engine::WorkerThreadPool;
 
         for ( size_t i = 0; i < static_cast<size_t>(numCascades); i++ ) {
             m_RenderQueues[i]->Reset();
@@ -947,7 +947,6 @@ bool D3D11ShadowMap::PrepareRecorder( int numCascades, bool isOutdoor ) {
     if ( Proby::V[2] == 0 || !isOutdoor || m_useAtlas || !m_cascadedShadowMap ) return false;
 
     if ( !m_Recorder ) m_Recorder = std::make_unique<D3D11ShadowRecorder>();
-    if ( !m_RecorderPool ) m_RecorderPool = std::make_unique<ThreadPool>( L"Shadow", 3 );
 
     D3D11ShadowRecorder::Request request;
     request.Cameras = &m_CascadeCRs;

@@ -32,7 +32,6 @@ class zCVob;
 class zCVobLight;
 class GSky;
 class D3D11ShadowRecorder;
-class ThreadPool;
 
 enum PS_DS_AtmosphericScatteringSlots {
     TX_ShadowmapArray = 3,
@@ -258,6 +257,5 @@ private:
     void CompareRecordedCascade( int cascadeIndex, const RenderShadowmapsParams& params );
 
     std::unique_ptr<D3D11ShadowRecorder> m_Recorder;
-    std::unique_ptr<ThreadPool> m_RecorderPool;
     bool m_Recording = false;
 };
