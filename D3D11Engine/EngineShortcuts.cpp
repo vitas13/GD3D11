@@ -517,12 +517,12 @@ namespace {
             __asm {
                 call MustListedWait
                 test al, al
-                jne wait
+                jne later
                 mov eax, [ebx]
                 push ebp
                 lea ecx, [esp + 0xB8]
                 jmp dword ptr [s_AfterListedReady]
-            wait:
+            later:
                 jmp dword ptr [s_ListedNext]
             }
         }
