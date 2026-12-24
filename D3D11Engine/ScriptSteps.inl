@@ -3,8 +3,8 @@ namespace ScriptSteps {
         Add = 0, Subtract = 1, Multiply = 2, Divide = 3, Remainder = 4, BitOr = 5, BitAnd = 6, Less = 7, Greater = 8,
         Assign = 9, Or = 11, And = 12, ShiftLeft = 13, ShiftRight = 14, LessOrEqual = 15, Equal = 16, NotEqual = 17,
         GreaterOrEqual = 18, AssignAdd = 19, AssignSubtract = 20, AssignMultiply = 21, AssignDivide = 22, Plus = 30,
-        Minus = 31, Not = 32, Complement = 33, PushInt = 64, PushVariable = 65, PushInstance = 67, AssignPointer = 71,
-        AssignFunction = 72, AssignInstance = 74, Jump = 75, JumpIfFalse = 76, SetInstance = 80, PushElement = 245
+        Minus = 31, Not = 32, Complement = 33, Call = 61, CallExternal = 62, PushInt = 64, PushVariable = 65,
+        PushInstance = 67, AssignPointer = 71, AssignFunction = 72, AssignInstance = 74, Jump = 75, JumpIfFalse = 76, SetInstance = 80, PushElement = 245
     };
 
     enum Type : unsigned { Float = 1, Int = 2, String = 3, Function = 5, Prototype = 6, Instance = 7 };
@@ -14,6 +14,7 @@ namespace ScriptSteps {
     constexpr int kDataSize = 2048;
     constexpr int kStringSize = 20;
     constexpr unsigned kClassVariable = 0x40000;
+    constexpr unsigned kExternal = 0x80000;
     constexpr unsigned kElementMask = 0xFFF;
     constexpr unsigned kCurrentInstance = 0x00AB6430;
     constexpr unsigned kCurrentInstanceAddress = 0x00AB6434;
@@ -44,6 +45,8 @@ namespace ScriptSteps {
     static_assert( offsetof( Parser, Symbols ) == 0x18 && offsetof( Parser, SymbolCount ) == 0x20 );
     static_assert( offsetof( Parser, Code ) == 0x48 && offsetof( Parser, Position ) == 0x4C );
     static_assert( offsetof( Parser, Data ) == 0x58 && offsetof( Parser, DataCount ) == 0x2058 );
+
+    bool RunKnownFunction( Parser* parser, int target );
 
     __forceinline int& IntAt( int address ) { return *reinterpret_cast<int*>( address ); }
 
@@ -262,6 +265,10 @@ namespace ScriptSteps {
             }
             case Jump:
                 parser->Position = parser->Code + Argument( step );
+                break;
+            case Call:
+                if ( !RunKnownFunction( parser, Argument( step ) ) ) return;
+                parser->Position = step + 5;
                 break;
             case JumpIfFalse:
                 if ( !HoldsOperand( parser ) ) return;

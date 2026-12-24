@@ -26,11 +26,13 @@ namespace Strefy {
 
     extern std::atomic<bool> On;
     extern constinit thread_local Thread* Tls;
+    extern std::atomic<unsigned> ScriptSampleAsked;
 
     Thread* Register();
     Node* AddChild( Node* parent, const void* key, const char* name );
     void RenameCurrent( const char* name );
     void Frame();
+    void KeepScriptSample( unsigned long long asked, int external, const int* positions, int depth );
     std::string Command( const std::string& arg, const std::string& dir );
 
     __forceinline Thread* Enter( const void* key, const char* name ) {
