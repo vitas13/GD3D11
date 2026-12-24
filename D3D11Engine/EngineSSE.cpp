@@ -24,6 +24,7 @@ namespace {
     constexpr int kSwitchOctree = 15;
     constexpr int kSwitchLeafVobs = 16;
     constexpr int kSwitchVerify = 17;
+    constexpr int kSwitchParticles = 18;
     constexpr DWORD kVerifyLogMs = 5000;
 
     constexpr int kRayWantNormal = 0x80;
@@ -401,6 +402,91 @@ namespace {
         found.Count += node.NumPolygons;
     }
 
+    struct ParticleEmitter {
+        unsigned char Unknown000[0x164];
+        int Collision;
+        unsigned char Unknown168[0xE0];
+        int MovesWithEmitter;
+        unsigned char Unknown24C[0x88];
+        int DirectionFrame;
+        unsigned char Unknown2D8[0x34];
+        float Gravity[3];
+        unsigned char Unknown318[0x40];
+        int FlockMode;
+    };
+    static_assert( offsetof( ParticleEmitter, Collision ) == 0x164 && offsetof( ParticleEmitter, MovesWithEmitter ) == 0x248 );
+    static_assert( offsetof( ParticleEmitter, DirectionFrame ) == 0x2D4 && offsetof( ParticleEmitter, Gravity ) == 0x30C );
+    static_assert( offsetof( ParticleEmitter, FlockMode ) == 0x358 );
+
+    struct ParticleEffect {
+        unsigned char Unknown00[0x54];
+        const ParticleEmitter* Emitter;
+        float Box[6];
+        void* Vob;
+        int FramesSinceBoxUpdate;
+        unsigned char Unknown78[0x18];
+        float FrameTime;
+    };
+    static_assert( offsetof( ParticleEffect, Box ) == 0x58 && offsetof( ParticleEffect, FramesSinceBoxUpdate ) == 0x74 );
+    static_assert( offsetof( ParticleEffect, FrameTime ) == 0x90 );
+
+    struct Particle {
+        Particle* Next;
+        float LocalAndWorldPosition[6];
+        float Velocity[3];
+        float LifeSpan;
+        float Alpha;
+        float AlphaVelocity;
+        float Size[2];
+        float SizeVelocity[2];
+        float Color[3];
+        float ColorVelocity[3];
+        void* Trail;
+    };
+    static_assert( offsetof( Particle, Velocity ) == 0x1C && offsetof( Particle, Alpha ) == 0x2C && offsetof( Particle, Color ) == 0x44 );
+    static_assert( offsetof( Particle, Trail ) == 0x5C && sizeof( Particle ) == 0x60 );
+    constexpr int kDirectionFollowsVob = 2;
+
+    using UpdateParticleFn = void( __fastcall* )( ParticleEffect*, void*, Particle* );
+    UpdateParticleFn s_updateParticle = reinterpret_cast<UpdateParticleFn>( 0x005AF500 );
+
+    int& s_particleUpdates = *reinterpret_cast<int*>( 0x008D8E00 );
+    const unsigned char& s_particleUpdatesReady = *reinterpret_cast<const unsigned char*>( 0x008D918C );
+
+    void StorePair( float* v, __m128 pair ) {
+        _mm_store_sd( reinterpret_cast<double*>( v ), _mm_castps_pd( pair ) );
+    }
+
+    void StoreVector( float* v, __m128 vector ) {
+        StorePair( v, vector );
+        _mm_store_ss( v + 2, _mm_movehl_ps( vector, vector ) );
+    }
+
+    bool HasPlainMotion( const ParticleEmitter& emitter, const Particle& particle ) {
+        if ( emitter.DirectionFrame == kDirectionFollowsVob || emitter.FlockMode || emitter.MovesWithEmitter || particle.Trail ) return false;
+        if ( !( s_particleUpdatesReady & 1 ) ) return false;
+        return emitter.Collision <= 0 || ( ( s_particleUpdates + 1 ) & 4 );
+    }
+
+    void MoveParticle( ParticleEffect& effect, Particle& particle ) {
+        ++s_particleUpdates;
+        const __m128 time = _mm_set1_ps( effect.FrameTime );
+        const __m128 velocity = LoadVector( particle.Velocity );
+        const __m128 position = _mm_add_ps( _mm_mul_ps( velocity, time ), LoadVector( particle.LocalAndWorldPosition ) );
+        StoreVector( particle.LocalAndWorldPosition, position );
+        StoreVector( particle.LocalAndWorldPosition + 3, position );
+        StoreVector( particle.Velocity, _mm_add_ps( _mm_mul_ps( LoadVector( effect.Emitter->Gravity ), time ), velocity ) );
+
+        const __m128d fade = _mm_mul_sd( _mm_cvtps_pd( _mm_load_ss( &particle.AlphaVelocity ) ), _mm_cvtps_pd( time ) );
+        _mm_store_ss( &particle.Alpha, _mm_cvtpd_ps( _mm_add_sd( fade, _mm_cvtps_pd( _mm_load_ss( &particle.Alpha ) ) ) ) );
+        StorePair( particle.Size, _mm_add_ps( _mm_mul_ps( LoadPair( particle.SizeVelocity ), time ), LoadPair( particle.Size ) ) );
+        StoreVector( particle.Color, _mm_add_ps( _mm_mul_ps( LoadVector( particle.ColorVelocity ), time ), LoadVector( particle.Color ) ) );
+
+        if ( effect.FramesSinceBoxUpdate != 0 ) return;
+        StoreVector( effect.Box, _mm_min_ps( position, LoadVector( effect.Box ) ) );
+        StoreVector( effect.Box + 3, _mm_max_ps( position, LoadVector( effect.Box + 3 ) ) );
+    }
+
     enum class Match { Exact, Close, Different };
 
     struct Tally {
@@ -414,7 +500,8 @@ namespace {
     Tally s_meshTally{ "mesh triangles" };
     Tally s_octreeTally{ "octree polygons" };
     Tally s_leafVobsTally{ "leaf vobs" };
-    Tally* const s_tallies[] = { &s_meshTally, &s_octreeTally, &s_leafVobsTally };
+    Tally s_particleTally{ "particles" };
+    Tally* const s_tallies[] = { &s_meshTally, &s_octreeTally, &s_leafVobsTally, &s_particleTally };
 
     void LogTallies() {
         static DWORD s_logged = GetTickCount();
@@ -548,6 +635,50 @@ namespace {
         RunEngineOctree( turbo, found, node );
     }
 
+    struct ParticleState {
+        Particle Moved;
+        float Box[6];
+        int Updates;
+    };
+
+    ParticleState CaptureParticle( const ParticleEffect& effect, const Particle& particle ) {
+        ParticleState state{ particle, {}, s_particleUpdates };
+        memcpy( state.Box, effect.Box, sizeof( state.Box ) );
+        return state;
+    }
+
+    void VerifyMoveParticle( ParticleEffect* effect, Particle* particle ) {
+        const ParticleState before = CaptureParticle( *effect, *particle );
+        MoveParticle( *effect, *particle );
+        const ParticleState ours = CaptureParticle( *effect, *particle );
+        *particle = before.Moved;
+        memcpy( effect->Box, before.Box, sizeof( before.Box ) );
+        s_particleUpdates = before.Updates;
+        s_updateParticle( effect, nullptr, particle );
+        const ParticleState engine = CaptureParticle( *effect, *particle );
+
+        Match match = memcmp( &ours, &engine, sizeof( ours ) ) == 0 ? Match::Exact : Match::Close;
+        if ( match == Match::Close ) {
+            const auto* a = reinterpret_cast<const float*>( &ours );
+            const auto* b = reinterpret_cast<const float*>( &engine );
+            for ( size_t i = 0; i < sizeof( ours ) / sizeof( float ); ++i )
+                if ( memcmp( a + i, b + i, sizeof( float ) ) != 0 && !IsClose( a[i], b[i] ) ) match = Match::Different;
+        }
+        Count( s_particleTally, match, [&] {
+            return std::format( "effect {} time {}, position {}, velocity {}, alpha {} changing by {}, engine: position {} alpha {}, ours: position {} alpha {}",
+                static_cast<const void*>( effect ), effect->FrameTime, Text( before.Moved.LocalAndWorldPosition ), Text( before.Moved.Velocity ),
+                before.Moved.Alpha, before.Moved.AlphaVelocity, Text( engine.Moved.LocalAndWorldPosition ), engine.Moved.Alpha,
+                Text( ours.Moved.LocalAndWorldPosition ), ours.Moved.Alpha );
+        } );
+    }
+
+    void __fastcall HookedUpdateParticle( ParticleEffect* effect, void*, Particle* particle ) {
+        const bool verify = Proby::V[kSwitchVerify] != 0;
+        if ( ( !verify && !Proby::V[kSwitchParticles] ) || !HasPlainMotion( *effect->Emitter, *particle ) ) return s_updateParticle( effect, nullptr, particle );
+        if ( verify ) VerifyMoveParticle( effect, particle );
+        else MoveParticle( *effect, *particle );
+    }
+
     template<class Function>
     void Attach( Function* original, Function hook, const char* name, std::string_view prologue ) {
         const auto* code = reinterpret_cast<const unsigned char*>( *original );
@@ -568,5 +699,6 @@ void EngineSSE::Hook() {
     Attach( &s_meshTraceRay, &HookedMeshTraceRay, "zCProgMeshProto::TraceRay", "\x83\xEC\x20\x8B\x54\x24\x30\x53\x8B\xD9"sv );
     Attach( &s_collectOctreePolygons, &HookedCollectOctreePolygons, "zCRayTurbo::TraverseTree", "\x83\xEC\x18\x53\x55\x56\x8B\x74\x24\x28"sv );
     Attach( &s_collectLeafVobs, &HookedCollectLeafVobs, "zCBspLeaf::TraceRayCollectVobs", "\x83\xEC\x08\x53\x55\x8B\xE9\x8B\x45\x34"sv );
+    Attach( &s_updateParticle, &HookedUpdateParticle, "zCParticleFX::UpdateParticle", "\x64\xA1\x00\x00\x00\x00\x6A\xFF\x68\xDE\x63\x80\x00"sv );
 #endif
 }
