@@ -382,6 +382,160 @@ namespace {
             else if ( !wanted && s_Library ) Release();
         }
     }
+
+    namespace PreviewHook {
+        constexpr DWORD kSetPreview = 0x0043DD80;
+        constexpr DWORD kBaseSetPreview = 0x0046F810;
+        constexpr BYTE kRestOfSetPreview[] = { 0x44, 0x24, 0x04, 0xE9, 0x83, 0x1A, 0x03, 0x00 };
+
+        constexpr size_t kHandler = 0xE850;
+        constexpr size_t kHandlerSize = 0xE1;
+        constexpr uint64_t kHandlerHash = 0x6D32156318407A99ull;
+        constexpr size_t kRelocated[] = { 0xE857, 0xE8A7, 0xE8BD, 0xE8D4, 0xE8E4, 0xE906 };
+        constexpr size_t kSkipRemoval = 0xE860;
+        constexpr size_t kOriginalAddress = 0xE884;
+
+        using Handler = std::array<BYTE, kHandlerSize>;
+
+        BYTE* s_Library = nullptr;
+        bool s_Unknown = false;
+        Handler s_Original;
+        Handler s_Kept;
+
+        bool IsKnownHandler( const BYTE* library ) {
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>( library + reinterpret_cast<const IMAGE_DOS_HEADER*>( library )->e_lfanew );
+            if ( nt->FileHeader.TimeDateStamp != StatusHook::kLibraryTimeStamp || nt->OptionalHeader.SizeOfImage != StatusHook::kLibraryImageSize ) return false;
+            Handler handler;
+            memcpy( handler.data(), library + kHandler, kHandlerSize );
+            for ( const size_t at : kRelocated )
+                At<DWORD>( handler.data(), at - kHandler ) -= reinterpret_cast<DWORD>( library ) - StatusHook::kLibraryPreferredBase;
+            uint64_t hash = 0xCBF29CE484222325ull;
+            for ( const BYTE byte : handler ) hash = ( hash ^ byte ) * 0x100000001B3ull;
+            return hash == kHandlerHash;
+        }
+
+        bool Put( BYTE* library, const Handler& handler ) {
+            PatchGuard::Write( reinterpret_cast<uintptr_t>( library + kHandler ), handler.data(), kHandlerSize, "KmLib status bar hook" );
+            return memcmp( library + kHandler, handler.data(), kHandlerSize ) == 0;
+        }
+
+        void Keep() {
+            const auto* entry = reinterpret_cast<const BYTE*>( kSetPreview );
+            if ( entry[0] != 0xE9 ) return;
+            const BYTE* target = entry + 5 + At<int>( entry, 1 );
+            BYTE* library = StatusHook::ModuleOf( target );
+            if ( !library ) return;
+            if ( target != library + kHandler || !IsKnownHandler( library )
+                || memcmp( entry + 5, kRestOfSetPreview, sizeof( kRestOfSetPreview ) ) != 0 ) {
+                s_Unknown = true;
+                Logging::Wrn( "Status bars: their hook is not the known KmLib.dll build, left as it is" );
+                return;
+            }
+            memcpy( s_Original.data(), library + kHandler, kHandlerSize );
+            s_Kept = s_Original;
+            s_Kept[kSkipRemoval - kHandler] = 0xEB;
+            At<DWORD>( s_Kept.data(), kOriginalAddress - kHandler ) = kBaseSetPreview;
+            if ( !Put( library, s_Kept ) ) {
+                s_Unknown = true;
+                Logging::Wrn( "Status bars: KmLib.dll could not be changed, left as it is" );
+                return;
+            }
+            s_Library = library;
+            Logging::Inf( "Status bars: the KmLib.dll hook stays in place between calls" );
+        }
+
+        void Release() {
+            const BYTE* handler = s_Library + kHandler;
+            if ( StatusHook::ModuleOf( handler ) == s_Library && memcmp( handler, s_Kept.data(), kHandlerSize ) == 0 && Put( s_Library, s_Original ) )
+                Logging::Inf( "Status bars: KmLib.dll rewrites its hook on every call again" );
+            s_Library = nullptr;
+        }
+
+        void Update() {
+            const bool wanted = Proby::V[25] != 0;
+            if ( wanted && !s_Library && !s_Unknown ) Keep();
+            else if ( !wanted && s_Library ) Release();
+        }
+    }
+
+    namespace SpawnSpread {
+        constexpr DWORD kEnableCall = 0x0077885D;
+        constexpr BYTE kEnableCallCode[] = { 0xFF, 0x90, 0xCC, 0x00, 0x00, 0x00, 0xEB, 0x0B };
+        constexpr DWORD kPassJump = 0x00777C5C;
+        constexpr BYTE kPassJumpCode[] = { 0xE9, 0x4F, 0x04, 0x00, 0x00 };
+        constexpr DWORD kCheckInsertNpc = 0x007780B0;
+        constexpr DWORD kPassInterval = 0x008BACCC;
+
+        constexpr size_t kVtblEnable = 0xCC;
+        constexpr size_t kManagerNodes = 0x00;
+        constexpr size_t kManagerNodeCount = 0x08;
+        constexpr size_t kManagerTime = 0x1C;
+        constexpr size_t kNodeDelay = 0x10;
+
+        using CheckInsertNpcFn = void( __fastcall* )( void* );
+        using EnableFn = void( __thiscall* )( void*, const XMFLOAT3* );
+
+        std::vector<const void*> s_Tried;
+        bool s_InPass = false;
+        bool s_InsertedOne = false;
+        bool s_SomeWait = false;
+
+        void Forget() {
+            s_Tried.clear();
+            s_SomeWait = false;
+        }
+
+        void __fastcall InsertNpc( void* npc, void*, const XMFLOAT3* position ) {
+            const EnableFn enable = At<EnableFn>( At<void*>( npc, 0 ), kVtblEnable );
+            if ( !s_InPass ) return enable( npc, position );
+            if ( std::find( s_Tried.begin(), s_Tried.end(), npc ) != s_Tried.end() ) return;
+            if ( s_InsertedOne ) {
+                s_SomeWait = true;
+                return;
+            }
+            s_InsertedOne = true;
+            s_Tried.push_back( npc );
+            s_InPass = false;
+            enable( npc, position );
+            s_InPass = true;
+        }
+
+        void KeepRespawnDelays( const void* manager, float interval ) {
+            void* const* nodes = At<void* const*>( manager, kManagerNodes );
+            for ( int i = 0; i < At<int>( manager, kManagerNodeCount ); ++i )
+                if ( nodes[i] ) At<float>( nodes[i], kNodeDelay ) += interval;
+        }
+
+        void __fastcall RunPass( void* manager ) {
+            const CheckInsertNpcFn checkInsertNpc = reinterpret_cast<CheckInsertNpcFn>( kCheckInsertNpc );
+            if ( !Proby::V[24] ) {
+                Forget();
+                return checkInsertNpc( manager );
+            }
+            ZoneScopedN( "EngineShortcuts::SpawnPass" );
+            const float interval = *reinterpret_cast<const float*>( kPassInterval );
+            if ( s_SomeWait ) KeepRespawnDelays( manager, interval );
+            else s_Tried.clear();
+            s_SomeWait = false;
+            s_InsertedOne = false;
+            s_InPass = true;
+            checkInsertNpc( manager );
+            s_InPass = false;
+            if ( s_SomeWait ) At<float>( manager, kManagerTime ) += interval;
+        }
+
+        void Hook() {
+            if ( memcmp( reinterpret_cast<const void*>( kEnableCall ), kEnableCallCode, sizeof( kEnableCallCode ) ) != 0
+                || memcmp( reinterpret_cast<const void*>( kPassJump ), kPassJumpCode, sizeof( kPassJumpCode ) ) != 0 ) {
+                Logging::Wrn( "Inserting people: the engine's code is already changed, left as it is" );
+                return;
+            }
+            BYTE call[6] = { 0xE8, 0, 0, 0, 0, INST_NOP };
+            At<DWORD>( call, 1 ) = reinterpret_cast<DWORD>( &InsertNpc ) - kEnableCall - 5;
+            PatchGuard::Write( kEnableCall, call, sizeof( call ), "PatchCall" );
+            PatchJMP( kPassJump, reinterpret_cast<DWORD>( &RunPass ) );
+        }
+    }
 }
 
 void EngineShortcuts::Hook() {
@@ -390,6 +544,7 @@ void EngineShortcuts::Hook() {
     PatchCall( FarParticles::kListTickCall, reinterpret_cast<DWORD>( &FarParticles::TickListed ) );
     PatchCall( MovementRays::kPathRayCall, reinterpret_cast<DWORD>( &MovementRays::TracePath ) );
     if ( HeroFloor::IsOriginalCall() ) PatchCall( HeroFloor::kCalcStateVarsCall, reinterpret_cast<DWORD>( &HeroFloor::CalcStateVars ) );
+    SpawnSpread::Hook();
     EngineLifetime::Subscribe( EngineLifetime::Kind::ParticleFX, 200, "EngineShortcuts",
         []( EngineLifetime::Event, void* object, EngineLifetime::Handle, void* ) { FarParticles::Forget( object ); } );
 }
@@ -398,11 +553,13 @@ void EngineShortcuts::Tick() {
     ParticleBoxes::LogStatistics();
     if ( !Proby::V[11] && !FarParticles::s_Waiting.empty() ) FarParticles::s_Waiting.clear();
     StatusHook::Update();
+    PreviewHook::Update();
 }
 
 void EngineShortcuts::ForgetWorld() {
     FarParticles::s_Waiting.clear();
     HeroFloor::s_NewWorld = true;
+    SpawnSpread::Forget();
 }
 #else
 void EngineShortcuts::Hook() {}
