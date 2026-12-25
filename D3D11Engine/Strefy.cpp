@@ -490,7 +490,7 @@ namespace Strefy {
 }
 
 namespace Proby {
-    int V[Count] = { 0, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 2, 1, 1, 1, 1, 1, 1 };
+    int V[Count] = { 0, 1, 2, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 2, 1, 1, 1, 1, 1, 1, 1 };
 
     void Load() {
         std::ifstream file( "system\\GD3D11\\watki.txt" );

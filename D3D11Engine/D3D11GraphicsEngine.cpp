@@ -6164,6 +6164,10 @@ void D3D11GraphicsEngine::DrawWaterSurfaces() {
             waterParams.WP_OceanFFT = ( ocean && oceanSim ) ? 1.0f : 0.0f;
             BindDynamicCBToPixelShader( 3, AllocateDynamicCB( &waterParams ) );
         };
+        if ( !oceanSim && Proby::V[29] ) {
+            const OceanTessConstants noOcean = {};
+            BindDynamicCBToPixelShader( 4, AllocateDynamicCB( &noOcean ) );
+        }
 
         if ( !FeatureLevel10Compatibility ) {
             // MDI path: one MDI call per texture batch
