@@ -286,8 +286,8 @@ namespace {
         constexpr uint64_t kCodeHash = 0xD48CF762A1A59303ull;
         constexpr size_t kRelocated[] = { 0xD1E7, 0xD1EC, 0xD213, 0xD220 };
         constexpr size_t kOriginalAddress = 0xD19B;
-        constexpr size_t kRemovePush = 0xD1B1;
         constexpr size_t kRemoveCall = 0xD1B8;
+        constexpr BYTE kDropArgument[] = { 0x83, 0xC4, 0x04, 0x90, 0x90 };
         constexpr size_t kInstall = 0xD212;
         constexpr size_t kInstallEnd = 0xD22C;
 
@@ -357,8 +357,7 @@ namespace {
             memcpy( s_Original.data(), library + kCode, kCodeSize );
             s_Kept = s_Original;
             At<DWORD>( s_Kept.data(), kOriginalAddress - kCode ) = reinterpret_cast<DWORD>( &UpdatePlayerStatus );
-            memset( &s_Kept[kRemovePush - kCode], INST_NOP, 5 );
-            memset( &s_Kept[kRemoveCall - kCode], INST_NOP, 5 );
+            memcpy( &s_Kept[kRemoveCall - kCode], kDropArgument, sizeof( kDropArgument ) );
             s_Kept[kInstall - kCode] = 0xEB;
             s_Kept[kInstall - kCode + 1] = static_cast<BYTE>( kInstallEnd - kInstall - 2 );
             if ( !Put( library, s_Kept ) ) {
